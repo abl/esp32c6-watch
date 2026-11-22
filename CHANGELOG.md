@@ -6,8 +6,9 @@ follows [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
-*Tooling and docs, plus three firmware changes (the esp-hal 1.2 platform move, #108, the roamer
-guard, and the weather fetch fix, all below); fold into the next release heading.*
+*Tooling, docs, and firmware changes (the esp-hal 1.2 platform move, on-watch HTTPS/voice,
+the "RAM busy" launch fix, #108 roamer guard, and the weather fetch fix, all below); fold into
+the next release heading.*
 
 - **Platform: esp-hal 1.2.3 / esp-radio 1.0.0-beta.1 / esp-rtos 0.4 / trouble-host 0.7.** Meant to be
   behavior-neutral; it unlocks hardware-accelerated TLS (mbedtls-rs 0.4) for on-watch HTTPS.
@@ -42,6 +43,22 @@ guard, and the weather fetch fix, all below); fold into the next release heading
   edited on a web page behind Cloudflare Access (`cloud/wifi-list`). Open networks now join as well.
 - **HTTPS client** (`https` feature, on for the C6 watch): TLS 1.2 with full certificate checks and one
   connection at a time. Try it with `https` on the debug console. Building needs clang, cmake and ninja.
+- **Games no longer fail to launch with "RAM busy".** After the launcher had been opened once,
+  every game launch failed until reboot. Three causes, each measured on glass with `heap-hooks`:
+  1. Opening the launcher grew Slint's `PartialRendererCache` slab from 8 KB to 16 KB. With the
+     main pool shredded, that 16 KB landed at the base of the reclaimed pool and never left,
+     leaving 49,152 B where the 51,455 B games framebuffer needs to fit. The cache is now grown
+     at boot (`ShellUi::prewarm_render_cache`), while main still has room for it.
+  2. Since #66, `suspend_scene()` parks the scene and frees nothing, so the launcher's ~34 KB was
+     still resident when the framebuffer was allocated. Closing the launcher only flips a
+     property; the launch path now renders one frame first so Slint actually drops it. The
+     watchface shows for one frame before the game.
+  3. Even then, leftovers from the launcher fragmented the reclaimed pool (63 KB free, no 51 KB
+     hole). The framebuffer is now 16 separately allocated strips of ~3.3 KB (same total size),
+     so any gaps will do.
+  Result: 6/6 launches across Snake, Tetris and Flappy with 17-37 KB of heap left in game (was:
+  every launch failing, and ~2.6 KB left when one did get through). A failed launch now logs a
+  `[HEAP] RAM busy:` line.
 - **Weather fetch no longer fails on every boot** (`[WX] failed: tcp read`). The network stack was
   seeded with a constant, so every boot reused the same TCP source ports and ran into the previous
   boot's dead connection. The seed now comes from the hardware RNG.
