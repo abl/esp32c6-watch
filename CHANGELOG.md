@@ -7,8 +7,12 @@ follows [Keep a Changelog](https://keepachangelog.com/); this project uses
 ## [Unreleased]
 
 *Tooling, docs, and firmware changes (the esp-hal 1.2 platform move, on-watch HTTPS/voice,
-the "RAM busy" launch fix, #108 roamer guard, and the weather fetch fix, all below); fold into
-the next release heading.*
+the 12-hour clock, the "RAM busy" launch fix, #108 roamer guard, and the weather fetch fix,
+all below); fold into the next release heading.*
+
+- **12-hour clock.** The watchface shows `9:05` / `1:30` instead of `09:05` / `13:30` (no AM/PM
+  on the face: the 108px clock font is trimmed to digits). The mesh ping note reads
+  "… · 1:30 PM".
 
 - **Platform: esp-hal 1.2.3 / esp-radio 1.0.0-beta.1 / esp-rtos 0.4 / trouble-host 0.7.** Meant to be
   behavior-neutral; it unlocks hardware-accelerated TLS (mbedtls-rs 0.4) for on-watch HTTPS.
