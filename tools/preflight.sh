@@ -208,7 +208,7 @@ if [[ $SKIP_TESTS -eq 0 ]]; then
     CRATES+=("${d##*/}")
   done
   TOTAL=0
-  for c in "${CRATES[@]}"; do
+  for c in ${CRATES[@]+"${CRATES[@]}"}; do
     # The vendored Slint renderer fork is excluded from the workspace.
     [[ "$c" == "i-slint-renderer-software" ]] && continue
     out=$("$CARGO" test -p "$c" --target "$HOST_TARGET" 2>&1)

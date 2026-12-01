@@ -14,8 +14,9 @@
 # the network).
 # Exit codes: 0 = clean; 1 = a crash or a missed WIFI+NTP (definite failure,
 # wins even in a partial run); 2 = inconclusive (noport: port never opened;
-# no-reset: no boot banner seen, so the reset never took) with no definite
-# failure to report.
+# no-reset: no boot banner seen, so the reset never took; also harness or
+# infrastructure errors such as a timeout, serial/OS error or bad arguments)
+# with no definite failure to report.
 #
 # WINDOW LENGTH IS LOAD-BEARING (#65). The window must exceed the failure's
 # latency or this harness reports "0% crash = stable" on firmware that crashes
@@ -26,15 +27,15 @@
 # A 12 s window scored a 4/4-panic build as 0/4 stable during the 2026-07-26
 # investigation. Default is now 50 s to clear the slowest known signature; only
 # shorten it deliberately, for a bug whose latency you have already measured.
-import sys, time, subprocess, re, os, shutil
+import sys, time, subprocess, os, shutil
 try:
     import serial
 except Exception:
     print("pyserial required"); sys.exit(2)
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyACM3"
-TRIALS = int(sys.argv[2]) if len(sys.argv) > 2 else 5
-WATCH_S = float(sys.argv[3]) if len(sys.argv) > 3 else 50.0
+PORT = "/dev/ttyACM3"
+TRIALS = 5
+WATCH_S = 50.0
 # espflash from PATH (any host); ESPFLASH overrides. The old hardcoded
 # /home/jp path only existed on one Linux box.
 ESPFLASH = os.environ.get("ESPFLASH") or shutil.which("espflash")
@@ -50,8 +51,10 @@ BANNER = b"ESP-ROM:esp32c6"
 def classify(buf, outcome, t_event):
     """Score one trial's captured bytes -> (outcome, wifi_ok, ntp_ok, reboots).
 
-    Markers count only AFTER the first boot banner, so output buffered from the
-    previous boot (read before reset() took effect) cannot score. No banner at
+    The WIFI/NTP markers count only AFTER the first boot banner, so output
+    buffered from the previous boot (read before reset() took effect) cannot
+    score a pass. Crash markers are checked on every line, deliberately: that
+    errs toward failure. No banner at
     all means the reset never took: "no-reset", inconclusive. More than one
     banner on an otherwise-alive trial is a "reboot-loop", a crash."""
     reboots = buf.count(BANNER)
@@ -68,6 +71,11 @@ def classify(buf, outcome, t_event):
     return outcome, wifi_ok, ntp_ok, reboots
 
 def main():
+    global PORT, TRIALS, WATCH_S
+    # Parsed here (not at import) so bad args reach the exit-2 handler below.
+    if len(sys.argv) > 1: PORT = sys.argv[1]
+    if len(sys.argv) > 2: TRIALS = int(sys.argv[2])
+    if len(sys.argv) > 3: WATCH_S = float(sys.argv[3])
     outcomes = []
     reached = []
     for i in range(TRIALS):
@@ -137,4 +145,10 @@ def main():
         sys.exit(2)
 
 if __name__ == "__main__":
-    main()
+    # Exit 1 means "the firmware crashed or missed"; a harness/infrastructure
+    # failure says nothing about the firmware, so it is inconclusive (2).
+    try:
+        main()
+    except (subprocess.TimeoutExpired, serial.SerialException, OSError, ValueError) as e:
+        print(f"INCONCLUSIVE: {type(e).__name__}: {e}")
+        sys.exit(2)
