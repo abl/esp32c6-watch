@@ -56,7 +56,10 @@ def classify(buf, outcome, t_event):
     banner on an otherwise-alive trial is a "reboot-loop", a crash."""
     reboots = buf.count(BANNER)
     if reboots == 0:
-        return "no-reset", False, False, 0
+        # An observed crash outranks a reset that didn't take: the firmware
+        # crashed, which is evidence either way. Only an otherwise-alive trial
+        # with no banner is inconclusive.
+        return (outcome if outcome != "alive" else "no-reset"), False, False, 0
     after = buf[buf.index(BANNER):]
     wifi_ok = b"[WIFI] ready" in after
     ntp_ok = b"[NTP] synced" in after
