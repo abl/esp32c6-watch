@@ -68,7 +68,6 @@ BUILDER=cargo
 SKIP_TESTS=0
 TESTS_ONLY=0
 ONLY=
-HOST_TARGET="${HOST_TARGET:-$(rustc -vV | sed -n "s/^host: //p")}"
 TRIPLE=riscv32imac-unknown-none-elf
 BIN=esp32c6-watch
 
@@ -98,8 +97,18 @@ CARGO=$(command -v cargo || echo "$HOME/.cargo/bin/cargo")
 # The ELF budget parsers need `strtonum`, a GNU awk extension. BSD awk (macOS)
 # lacks it, so prefer gawk and refuse to run without a capable awk.
 AWK=$(command -v gawk || command -v awk) || { echo "preflight: need awk" >&2; exit 2; }
-"$AWK" 'BEGIN { exit !(strtonum("0x10") == 16) }' 2>/dev/null \
-  || { echo "preflight: $AWK lacks strtonum — install GNU awk (macOS: brew install gawk)" >&2; exit 2; }
+# Only the link/budget path parses ELFs; a mawk-only box can still --tests-only.
+if [[ $TESTS_ONLY -eq 0 ]]; then
+  "$AWK" 'BEGIN { exit !(strtonum("0x10") == 16) }' 2>/dev/null \
+    || { echo "preflight: $AWK lacks strtonum — install GNU awk (macOS: brew install gawk)" >&2; exit 2; }
+fi
+# Host target for the crate tests: PREFLIGHT_HOST_TARGET overrides, else cargo's
+# own host triple. Only needed when tests run (--skip-tests link runs skip it).
+HOST_TARGET=
+if [[ $SKIP_TESTS -eq 0 ]]; then
+  HOST_TARGET="${PREFLIGHT_HOST_TARGET:-$("$CARGO" -vV 2>/dev/null | sed -n 's/^host: //p')}"
+  [[ -n $HOST_TARGET ]] || { echo "preflight: cannot determine host target" >&2; exit 2; }
+fi
 
 # --- budget constants, PARSED FROM SOURCE so they cannot drift -------------
 # STACK_FLOOR is the boot assert's own value; hardcoding it here would let the
@@ -190,27 +199,42 @@ measure() {
 if [[ $SKIP_TESTS -eq 0 ]]; then
   note "host crate tests (-p, host target — see the comment above)"
   # Discover crates instead of hardcoding, so a new one is covered on day one.
-  # Portable discovery (GNU and BSD find): `-printf` is GNU-only, and on macOS
-  # it made this list EMPTY — every run then "passed" with 0 host tests.
-  mapfile -t CRATES < <(find crates -mindepth 2 -maxdepth 2 -name Cargo.toml \
-                        | while read -r m; do basename "$(dirname "$m")"; done | sort)
+  # Portable discovery (bash 3.2 safe, no GNU find/mapfile): `find -printf` made
+  # this list EMPTY on macOS — every run then "passed" with 0 host tests.
+  CRATES=()
+  for m in crates/*/Cargo.toml; do
+    [[ -f $m ]] || continue
+    d=${m%/Cargo.toml}
+    CRATES+=("${d##*/}")
+  done
   TOTAL=0
   for c in "${CRATES[@]}"; do
     # The vendored Slint renderer fork is excluded from the workspace.
     [[ "$c" == "i-slint-renderer-software" ]] && continue
     out=$("$CARGO" test -p "$c" --target "$HOST_TARGET" 2>&1)
+    rc=$?
     if grep -qE '^error' <<<"$out"; then
       fail "$c: build/test error"
       grep -E '^error' <<<"$out" | head -3 | sed 's/^/        /'
       continue
     fi
+    # `test result: ok. 12 passed; 0 failed; ...` -> $4=passed, $6=failed
     n=$(grep -E '^test result' <<<"$out" \
-        | awk -F'[ ;]' '{p+=$4; f+=$6} END{print p"/"p+f}')
+        | awk -F'[ ;]+' '{p+=$4; f+=$6} END{print p+0"/"p+f}')
+    np=${n%%/*}
+    [[ $np =~ ^[0-9]+$ ]] || np=0
+    nres=$(grep -c '^test result' <<<"$out")
     if grep -qE '^test result: FAILED' <<<"$out"; then
       fail "$c: tests failed ($n)"
+    elif [[ $rc -ne 0 ]]; then
+      fail "$c: cargo test exited $rc ($n)"
+    elif [[ $nres -eq 0 ]]; then
+      fail "$c: no 'test result' lines in cargo output"
+    elif [[ $np -eq 0 ]]; then
+      fail "$c: ran 0 tests ($n)"
     else
       pass "$c: $n"
-      TOTAL=$(( TOTAL + $(cut -d/ -f1 <<<"$n") ))
+      TOTAL=$(( TOTAL + np ))
     fi
   done
   info "total: $TOTAL host tests"
