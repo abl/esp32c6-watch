@@ -68,7 +68,7 @@ BUILDER=cargo
 SKIP_TESTS=0
 TESTS_ONLY=0
 ONLY=
-HOST_TARGET=x86_64-unknown-linux-gnu
+HOST_TARGET="${HOST_TARGET:-$(rustc -vV | sed -n "s/^host: //p")}"
 TRIPLE=riscv32imac-unknown-none-elf
 BIN=esp32c6-watch
 
@@ -95,6 +95,11 @@ info()  { printf '        %s\n' "$*"; }
 NM=$(command -v llvm-nm || command -v nm) || { echo "preflight: need nm" >&2; exit 2; }
 RE=$(command -v llvm-readelf || command -v readelf) || { echo "preflight: need readelf" >&2; exit 2; }
 CARGO=$(command -v cargo || echo "$HOME/.cargo/bin/cargo")
+# The ELF budget parsers need `strtonum`, a GNU awk extension. BSD awk (macOS)
+# lacks it, so prefer gawk and refuse to run without a capable awk.
+AWK=$(command -v gawk || command -v awk) || { echo "preflight: need awk" >&2; exit 2; }
+"$AWK" 'BEGIN { exit !(strtonum("0x10") == 16) }' 2>/dev/null \
+  || { echo "preflight: $AWK lacks strtonum — install GNU awk (macOS: brew install gawk)" >&2; exit 2; }
 
 # --- budget constants, PARSED FROM SOURCE so they cannot drift -------------
 # STACK_FLOOR is the boot assert's own value; hardcoding it here would let the
@@ -163,11 +168,11 @@ rom_region() {
 measure() {
   local elf="$1" base=0 len=0
   read -r base len <<<"$(rom_region || echo '0 0')"
-  "$NM" "$elf" 2>/dev/null | awk '
+  "$NM" "$elf" 2>/dev/null | "$AWK" '
     / _bss_end$/     { b = strtonum("0x" $1) }
     / _stack_start$/ { s = strtonum("0x" $1) }
     END { printf "%d ", s - b }'
-  "$RE" -S -W "$elf" 2>/dev/null | awk -v base="$base" -v len="$len" '
+  "$RE" -S -W "$elf" 2>/dev/null | "$AWK" -v base="$base" -v len="$len" '
     /^  \[/ {
       a = strtonum("0x" $4); z = strtonum("0x" $6)
       if (base > 0 && a >= base && a < base + len && z > 0 && a + z > m) m = a + z
@@ -185,8 +190,10 @@ measure() {
 if [[ $SKIP_TESTS -eq 0 ]]; then
   note "host crate tests (-p, host target — see the comment above)"
   # Discover crates instead of hardcoding, so a new one is covered on day one.
-  mapfile -t CRATES < <(find crates -maxdepth 2 -name Cargo.toml -printf '%h\n' \
-                        | xargs -r -n1 basename | sort)
+  # Portable discovery (GNU and BSD find): `-printf` is GNU-only, and on macOS
+  # it made this list EMPTY — every run then "passed" with 0 host tests.
+  mapfile -t CRATES < <(find crates -mindepth 2 -maxdepth 2 -name Cargo.toml \
+                        | while read -r m; do basename "$(dirname "$m")"; done | sort)
   TOTAL=0
   for c in "${CRATES[@]}"; do
     # The vendored Slint renderer fork is excluded from the workspace.
@@ -207,6 +214,9 @@ if [[ $SKIP_TESTS -eq 0 ]]; then
     fi
   done
   info "total: $TOTAL host tests"
+  # Zero is a failure, not a pass: an empty crate list or a test-count parse
+  # that silently finds nothing must never read as green.
+  [[ ${#CRATES[@]} -gt 0 && $TOTAL -gt 0 ]] || fail "host tests: discovered ${#CRATES[@]} crates, ran $TOTAL tests"
 
   # #92: every non-pin board constant has a real reader (pins are documentation
   # of record by design; see src/board/mod.rs). Text scan, no build: cheap.

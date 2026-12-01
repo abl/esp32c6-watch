@@ -16,7 +16,7 @@
 # A 12 s window scored a 4/4-panic build as 0/4 stable during the 2026-07-26
 # investigation. Default is now 50 s to clear the slowest known signature; only
 # shorten it deliberately, for a bug whose latency you have already measured.
-import sys, time, subprocess, re
+import sys, time, subprocess, re, os
 try:
     import serial
 except Exception:
@@ -25,18 +25,24 @@ except Exception:
 PORT = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyACM3"
 TRIALS = int(sys.argv[2]) if len(sys.argv) > 2 else 5
 WATCH_S = float(sys.argv[3]) if len(sys.argv) > 3 else 50.0
-ESPFLASH = "/home/jp/.cargo/bin/espflash"
+import shutil
+# espflash from PATH (any host); ESPFLASH overrides. The old hardcoded
+# /home/jp path only existed on one Linux box.
+ESPFLASH = os.environ.get("ESPFLASH") or shutil.which("espflash")
+if not ESPFLASH:
+    print("espflash not found on PATH (set ESPFLASH=/path/to/espflash)"); sys.exit(2)
 
 def reset():
     subprocess.run([ESPFLASH, "reset", "--port", PORT],
                    capture_output=True, timeout=30)
 
 outcomes = []
+reached = []
 for i in range(TRIALS):
     try:
         p = serial.Serial(PORT, 115200, timeout=0.2)
     except Exception as e:
-        print(f"trial {i}: port open failed ({e})"); outcomes.append("noport"); continue
+        print(f"trial {i}: port open failed ({e})"); outcomes.append("noport"); reached.append(False); continue
     reset()
     t0 = time.time()
     buf = b""
@@ -57,7 +63,13 @@ for i in range(TRIALS):
     p.close()
     # count boot banners = reboots within the window
     reboots = buf.count(b"ESP-ROM:esp32c6")
-    tag = f"{outcome}" + (f" @{t_event:.1f}s" if t_event else "") + f" (boots={reboots})"
+    # Reaching the network is part of "stable" (spec §5): a boot that never
+    # associates or never syncs time is not a pass even if nothing panicked.
+    wifi_ok = b"[WIFI] ready" in buf
+    ntp_ok = b"[NTP] synced" in buf
+    reached.append(wifi_ok and ntp_ok)
+    tag = (f"{outcome}" + (f" @{t_event:.1f}s" if t_event else "")
+           + f" (boots={reboots}, wifi={'y' if wifi_ok else 'N'}, ntp={'y' if ntp_ok else 'N'})")
     print(f"trial {i+1}/{TRIALS}: {tag}")
     outcomes.append(outcome)
 
@@ -84,3 +96,7 @@ if noport:
     print(f"WARNING: {noport}/{TRIALS} trials could not open {PORT}; "
           f"this run is partial, not a clean pass.")
     sys.exit(2)
+missed = sum(1 for r, o in zip(reached, outcomes) if o != "noport" and not r)
+print(f"REACHED WIFI+NTP: {observed - missed}/{observed}")
+if crashes or missed:
+    sys.exit(1)
