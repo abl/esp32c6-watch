@@ -180,7 +180,7 @@ impl WriteGuard {
     /// Granting is checked once, up front, because the region writer
     /// (esp-bootloader-esp-idf 0.6 `FlashRegion`) confines every write and
     /// erase to the partition itself. That confinement only holds if both
-    /// edges sit on `erase_unit` boundaries, so a misaligned partition is
+    /// edges sit on [`ERASE_UNIT`] boundaries, so a misaligned partition is
     /// refused even when no protected range is near it. The unit is the fixed
     /// [`ERASE_UNIT`], not a parameter, so a caller cannot weaken the check.
     ///
@@ -207,7 +207,7 @@ mod tests {
     const OTA_1: (u32, u32) = (0x61_0000, 0x60_0000);
     const OTADATA: u32 = 0xD000;
     const CONFIG: u32 = 0xC1_0000;
-    const SECTOR: u32 = 4096;
+    const SECTOR: u32 = ERASE_UNIT;
 
     /// Guard as the firmware builds it when running from ota_0.
     fn guard_running_ota0() -> WriteGuard {
