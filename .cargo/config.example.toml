@@ -1,5 +1,5 @@
 [target.riscv32imac-unknown-none-elf]
-runner = "espflash flash --monitor --chip esp32c6"
+runner = "espflash flash --monitor --chip esp32c6 --flash-size 16mb --partition-table partitions.csv"
 
 [env]
 ESP_LOG="info"

@@ -102,7 +102,11 @@ cp .cargo/config.example.toml .cargo/config.toml
 cargo build --release
 
 # 4. Flash + monitor
-espflash flash --monitor --chip esp32c6 \
+#    --partition-table is REQUIRED: without it espflash writes its default
+#    factory-only table (4 MB app) — the image won't fit, and the A/B OTA
+#    layout would be lost. See docs/ota-deploy.md.
+espflash flash --monitor --chip esp32c6 --flash-size 16mb \
+  --partition-table partitions.csv \
   target/riscv32imac-unknown-none-elf/release/esp32c6-watch
 ```
 
