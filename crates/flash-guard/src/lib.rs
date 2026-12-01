@@ -26,6 +26,8 @@
 //!   boundaries — `esp-storage`'s `Storage::write` is a read-modify-write
 //!   that unconditionally ERASES every touched 4 KB sector, so the write's
 //!   true blast radius is the sector-aligned superset.
+//! - [`WriteGuard::check_partition`] grants a whole partition to a region
+//!   writer: aligned, non-empty, and clear of every protected range.
 //! - Zero-length writes touch nothing and always pass; zero-length deny
 //!   ranges protect nothing and are ignored.
 //! - All arithmetic is u64-widened: `offset + len` can never wrap into a
@@ -50,6 +52,17 @@ pub struct Violation {
     pub range_start: u32,
     /// End (exclusive) of the protected range that was hit.
     pub range_end: u32,
+}
+
+/// Why a whole partition was not granted as a writable region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionRefusal {
+    /// Zero length, end past 4 GiB, or an edge not on an erase-unit boundary.
+    /// A region writer erases whole sectors, so an unaligned edge would let an
+    /// erase reach outside the partition the region was granted for.
+    Malformed { offset: u32, len: u32 },
+    /// The partition intersects a protected range.
+    Protected(Violation),
 }
 
 /// A deny-list of absolute flash ranges `[start, end)` that writes must
@@ -147,6 +160,31 @@ impl WriteGuard {
             }
         }
         Ok(())
+    }
+
+    /// May the whole partition `[offset, offset + len)` be handed out as a
+    /// writable region?
+    ///
+    /// Granting is checked once, up front, because the region writer
+    /// (esp-bootloader-esp-idf 0.6 `FlashRegion`) confines every write and
+    /// erase to the partition itself. That confinement only holds if both
+    /// edges sit on `erase_unit` boundaries, so a misaligned partition is
+    /// refused even when no protected range is near it.
+    pub fn check_partition(
+        &self,
+        offset: u32,
+        len: u32,
+        erase_unit: u32,
+    ) -> Result<(), PartitionRefusal> {
+        let end = offset as u64 + len as u64;
+        let aligned = erase_unit != 0
+            && erase_unit.is_power_of_two()
+            && offset % erase_unit == 0
+            && len % erase_unit == 0;
+        if len == 0 || end > u32::MAX as u64 || !aligned {
+            return Err(PartitionRefusal::Malformed { offset, len });
+        }
+        self.check(offset, len).map_err(PartitionRefusal::Protected)
     }
 }
 
@@ -301,5 +339,77 @@ mod tests {
         assert!(g.check_rmw(OTA_1.0, 4096, SECTOR).is_err());
         assert!(g.check_rmw(CONFIG, 113, SECTOR).is_ok());
         assert!(g.check_rmw(OTADATA, 32, SECTOR).is_ok());
+    }
+
+    // --- Whole-partition grants (esp-bootloader-esp-idf 0.6 FlashRegion) ---
+
+    const OTADATA_LEN: u32 = 0x2000;
+
+    #[test]
+    fn otadata_partition_may_be_granted_while_ota0_runs() {
+        let g = guard_running_ota0();
+        assert_eq!(g.check_partition(OTADATA, OTADATA_LEN, SECTOR), Ok(()));
+    }
+
+    #[test]
+    fn inactive_slot_may_be_granted_while_ota0_runs() {
+        let g = guard_running_ota0();
+        assert_eq!(g.check_partition(OTA_1.0, OTA_1.1, SECTOR), Ok(()));
+    }
+
+    #[test]
+    fn running_slot_is_never_granted() {
+        let g = guard_running_ota0();
+        match g.check_partition(OTA_0.0, OTA_0.1, SECTOR) {
+            Err(PartitionRefusal::Protected(v)) => {
+                assert_eq!((v.range_start, v.range_end), (0x10_000, 0x61_0000))
+            }
+            other => panic!("expected Protected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn boot_region_is_never_granted() {
+        let g = guard_running_ota0();
+        assert!(matches!(
+            g.check_partition(0x8000, 0x1000, SECTOR),
+            Err(PartitionRefusal::Protected(_))
+        ));
+    }
+
+    #[test]
+    fn misaligned_partition_is_refused_because_rmw_would_spill() {
+        // A region writer erases whole sectors; an unaligned partition edge
+        // means an erase reaches outside the partition it was granted.
+        let g = WriteGuard::new();
+        assert!(matches!(
+            g.check_partition(OTADATA + 0x800, 0x1000, SECTOR),
+            Err(PartitionRefusal::Malformed { .. })
+        ));
+        assert!(matches!(
+            g.check_partition(OTADATA, 0x1800, SECTOR),
+            Err(PartitionRefusal::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn empty_or_overflowing_partition_is_malformed() {
+        let g = WriteGuard::new();
+        assert!(matches!(g.check_partition(OTADATA, 0, SECTOR), Err(PartitionRefusal::Malformed { .. })));
+        assert!(matches!(
+            g.check_partition(0xFFFF_F000, 0x2000, SECTOR),
+            Err(PartitionRefusal::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn fail_safe_mode_grants_neither_slot() {
+        let mut g = WriteGuard::new();
+        g.deny(BOOT_REGION.0, BOOT_REGION.1).unwrap();
+        g.deny(OTA_0.0, OTA_0.1).unwrap();
+        g.deny(OTA_1.0, OTA_1.1).unwrap();
+        assert!(g.check_partition(OTA_0.0, OTA_0.1, SECTOR).is_err());
+        assert!(g.check_partition(OTA_1.0, OTA_1.1, SECTOR).is_err());
+        assert_eq!(g.check_partition(OTADATA, OTADATA_LEN, SECTOR), Ok(()));
     }
 }
