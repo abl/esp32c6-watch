@@ -2134,11 +2134,17 @@ async fn main(_spawner: Spawner) -> ! {
     // (draining) + STT = 5; SocketSet::add PANICS when full, so the headroom
     // is correctness, not comfort (~200B of .bss).
     static RESOURCES: StaticCell<embassy_net::StackResources<5>> = StaticCell::new();
+    // Seeds the first TCP source port and the ISNs, so it must differ on every
+    // boot. A constant made each boot replay the same ports: the weather fetch
+    // always reused the 4-tuple of the previous boot's dead connection, where
+    // the server's receive window stays at 0 and the request never leaves.
+    let rng = esp_hal::rng::Rng::new();
+    let net_seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
     let (stack, runner) = embassy_net::new(
         wifi_station,
         net_config,
         RESOURCES.init(embassy_net::StackResources::new()),
-        12345u64,
+        net_seed,
     );
     _spawner.spawn(net_stack_task(runner).expect("net_stack_task token"));
 
