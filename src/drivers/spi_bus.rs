@@ -44,18 +44,19 @@
 //!    is genuinely shared with the touch controller, so a transfer that is left
 //!    in flight with CS low is a transfer that blocks touch polling anyway; the
 //!    deferred trick buys nothing and costs a CS-ownership hazard. This driver
-//!    uses `SpiDmaBus` (DMA'd, but synchronous). Revisit only if profiling on
-//!    glass shows the strip flush dominating, and only with a plan for who owns
-//!    CS during the overlap.
+//!    uses `SpiDma` (DMA'd, but synchronous; in esp-hal 1.2 `SpiDma` itself is
+//!    the bus). Revisit only if profiling on glass shows the strip flush
+//!    dominating, and only with a plan for who owns CS during the overlap.
 //!
 //! # ⚠️ The invariant that makes DC framing safe — do not break it
 //!
 //! Every `write_c*` here raises DC immediately after shipping the opcode byte.
-//! That is only correct because `SpiDmaBus::write` is **fully synchronous down
+//! That is only correct because `SpiDma::write` is **fully synchronous down
 //! to the last clock edge**: it ends each chunk with `wait_for_idle()`, whose
 //! `is_done()` checks `driver().busy()` — the SPI peripheral's own busy flag —
-//! *before* looking at the DMA channel (esp-hal 1.1.2,
-//! `src/spi/master/dma.rs:343-369`). So when `write` returns, the byte has been
+//! *before* looking at the DMA channel (esp-hal 1.2.3,
+//! `src/spi/master/dma.rs:1019-1044` for `is_done`/`wait_for_idle`, and
+//! `:1500-1531` for `write`). So when `write` returns, the byte has been
 //! clocked out, not merely handed to the DMA.
 //!
 //! If anyone later swaps this for a deferred/non-blocking flush (the
@@ -73,7 +74,7 @@
 //! is being silently inherited here.
 
 use esp_hal::gpio::Output;
-use esp_hal::spi::master::{Config as SpiConfig, SpiDmaBus};
+use esp_hal::spi::master::{Config as SpiConfig, SpiDma};
 use esp_hal::time::Rate;
 use esp_hal::Blocking;
 
@@ -86,8 +87,10 @@ use crate::board;
 /// watch's equivalent strip is 1640 B because its panel is 410 px wide; its
 /// `DMA_CHUNK` is 2048, the next power of two above that.)
 ///
-/// `SpiDmaBus::write` already re-chunks anything longer than the DMA TX buffer,
-/// so this constant bounds the *staging* array, i.e. `.bss`. Bigger would only
+/// `SpiDma::write` never truncates: in-place writes (DMA straight from the
+/// slice) are chunked at the 32736 B DMA maximum, and copied writes (through the
+/// `with_buffers` TX buffer) at that buffer's capacity. So this constant bounds
+/// the *staging* array, i.e. `.bss`. Bigger would only
 /// help `write_repeat`, which is not on any latency-critical path.
 ///
 /// # PSRAM: internal RAM is a preference here, not a requirement
@@ -119,20 +122,14 @@ use crate::board;
 /// directly rather than memcpy'd through internal RAM first.
 ///
 /// ★ Scope, which is still worth stating because it is easy to get backwards:
-/// whatever memory rules apply, they apply to the `DmaRxBuf`/`DmaTxBuf` the
-/// **caller** builds and hands to `Spi::with_buffers()`
-/// (`esp-hal-1.1.2/src/spi/master/dma.rs:590`) and which `SpiDmaBus` then owns
-/// (`:846`, field at `:852`) — that is the memory the DMA engine reads. They do
-/// **not** apply to [`SharedSpiBus`]'s own `stage` array below. Nothing DMAs out
-/// of `stage`; the CPU copies from it into the `DmaTxBuf`, at `dma.rs:940`:
-///
-/// ```text
-/// self.tx_buf.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
-/// ```
-///
-/// The engine never sees the caller's slice. The word "staging" fits both
-/// allocations, which is why a rule phrased as "SPI staging buffers must be
-/// internal RAM" points at the one that cannot matter.
+/// in esp-hal 1.2.3 `SpiDma::write` takes one of two paths
+/// (`src/spi/master/dma.rs:1500-1531`). A slice DMA can reach in place is sent
+/// straight from the slice, so with `stage` in internal RAM **the DMA engine
+/// reads `stage` itself** and the DMA memory rules apply to it. The
+/// `DmaTxBuf` the **caller** hands to `Spi::with_buffers()` is only the
+/// copy-through fallback for slices the engine cannot read directly. The
+/// `DmaRxBuf` is used only by the read/transfer paths. (esp-hal 1.1.2 always
+/// copied into the `DmaTxBuf` at `dma.rs:940`; that is no longer true.)
 ///
 /// If a PSRAM region is ever added: `psram_allocator!` extends the **same global
 /// heap** rather than creating a second allocator, and unqualified allocations
@@ -160,7 +157,7 @@ const CMD_RAMWR: u8 = 0x2C;
 const CMD_RAMWR_CONT: u8 = 0x3C;
 
 pub struct SharedSpiBus<'d> {
-    spi: SpiDmaBus<'d, Blocking>,
+    spi: SpiDma<'d, Blocking>,
     dc: Output<'d>,
     lcd_cs: Output<'d>,
     touch_cs: Option<Output<'d>>,
@@ -184,7 +181,7 @@ impl<'d> SharedSpiBus<'d> {
     /// board with no card fitted still has a floating pin. Pass it even if you
     /// never intend to use the slot.
     pub fn new(
-        spi: SpiDmaBus<'d, Blocking>,
+        spi: SpiDma<'d, Blocking>,
         dc: Output<'d>,
         lcd_cs: Output<'d>,
         // Option-alized on main (S3 uses this bus with NOTHING else on it —

@@ -1,12 +1,20 @@
 //! `GuardedFlash` (#55): the one runtime flash writer, range-checked.
 //!
-//! Wraps the shared `esp_storage::FlashStorage` so that EVERY
-//! `embedded_storage::Storage::write` — config saves, otadata flips, OTA
-//! chunk streams, whatever a future caller computes — is validated against a
-//! deny-list of protected flash ranges before it touches hardware. A write
-//! that intersects a protected range is refused with
-//! [`FlashStorageError::OutOfBounds`] and a loud log line; it can never
-//! silently corrupt the running image again.
+//! Wraps the shared `esp_storage::FlashStorage` so that EVERY write is
+//! validated against a deny-list of protected flash ranges before it touches
+//! hardware, by one of two paths:
+//!
+//! - per write: the `embedded_storage::Storage::write` impl (config record,
+//!   mesh OTA chunks, whatever a future caller computes) checks each write's
+//!   span. A write that intersects a protected range is refused with
+//!   [`FlashStorageError::OutOfBounds`] and a loud log line.
+//! - per whole-partition grant: [`GuardedFlash::region`] (HTTP OTA image,
+//!   otadata flips) checks the entire partition once before handing out a
+//!   `FlashRegion` that cannot write outside it. A refused grant is an error
+//!   and a loud log line.
+//!
+//! Neither path can reach a protected range; a write can never silently
+//! corrupt the running image again.
 //!
 //! Protected at boot (see `main.rs`): the bootloader + partition-table region
 //! (`0x0..0x9000`) and the app slot the CPU is actually executing from (MMU
@@ -21,9 +29,17 @@
 //! host-tested `crates/flash-guard` (pure, no_std) — see its tests for the
 //! exact #55 incident vectors.
 //!
-//! Deliberately NOT implemented: the `NorFlash` erase/word-write traits. The
-//! only way through this wrapper is the checked `Storage` interface — code
-//! that wants a raw erase does not compile against the shared mutex.
+//! Deliberately NOT implemented on `GuardedFlash`: the `NorFlash`
+//! erase/word-write traits. A raw erase is possible only through a granted
+//! region (`f.region(entry)?.erase(..)`), and it is confined to that
+//! partition, whose edges `check_partition` requires to be erase-unit
+//! aligned, so the sector erase cannot spill outside it.
+//!
+//! Region writes (esp-bootloader-esp-idf 0.6 `FlashRegion`, used for OTA
+//! images and otadata) go through [`GuardedFlash::region`], which grants a
+//! whole partition only if `flash_guard::WriteGuard::check_partition`
+//! clears it. A region cannot write outside its partition, so the grant
+//! check is the whole guarantee.
 
 use embedded_storage::{ReadStorage, Storage};
 use esp_println::println;
@@ -32,6 +48,7 @@ use flash_guard::WriteGuard;
 
 /// NOR flash erase unit (one sector) on the ESP32-C6.
 const SECTOR_SIZE: u32 = 4096;
+const _: () = assert!(SECTOR_SIZE == flash_guard::ERASE_UNIT);
 
 /// The shared flash handle with a write deny-list. See module docs.
 pub struct GuardedFlash {
@@ -43,6 +60,41 @@ impl GuardedFlash {
     /// Wrap `inner`, refusing writes that intersect `guard`'s ranges.
     pub fn new(inner: FlashStorage<'static>, guard: WriteGuard) -> Self {
         Self { inner, guard }
+    }
+
+    /// Read the partition table through the shared handle (read-only, so no
+    /// guard check). esp-bootloader-esp-idf 0.6 needs the concrete
+    /// `FlashStorage`, which only this module may touch.
+    pub fn read_partition_table<'b>(
+        &mut self,
+        buf: &'b mut [u8],
+    ) -> Result<esp_bootloader_esp_idf::partitions::PartitionTable<'b>, esp_bootloader_esp_idf::partitions::Error>
+    {
+        esp_bootloader_esp_idf::partitions::read_partition_table(&mut self.inner, buf)
+    }
+
+    /// Grant a writable view of one whole partition, or refuse it (#55).
+    ///
+    /// A `FlashRegion` confines every write and erase to its partition
+    /// (esp-bootloader-esp-idf `partitions.rs` `in_range`), so checking the
+    /// whole partition once here is the same guarantee as the per-write
+    /// check `Storage::write` makes: nothing handed out can reach the
+    /// booted slot or the bootloader/partition-table region.
+    pub fn region(
+        &mut self,
+        entry: esp_bootloader_esp_idf::partitions::PartitionEntry,
+    ) -> Result<esp_bootloader_esp_idf::partitions::FlashRegion<'_, 'static>, flash_guard::PartitionRefusal>
+    {
+        if let Err(r) = self.guard.check_partition(entry.offset(), entry.len()) {
+            println!(
+                "[FLASH-GUARD] REFUSED region grant {:#x}+{:#x}: {:?}",
+                entry.offset(),
+                entry.len(),
+                r
+            );
+            return Err(r);
+        }
+        Ok(entry.as_flash_region(&mut self.inner))
     }
 }
 

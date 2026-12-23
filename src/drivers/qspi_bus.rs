@@ -2,12 +2,14 @@
 //
 // The bulk pixel push (`write_pixels`, the Slint two-line strip flush that runs
 // once per rendered line-pair) is the render loop's hottest CPU sink. Previously
-// it went through `SpiDmaBus::half_duplex_write`, which DMAs the bytes but then
+// it went through the blocking `SpiDmaBus::half_duplex_write` (that wrapper is
+// gone in esp-hal 1.2; `SpiDma` itself is the bus), which DMAs the bytes but then
 // BUSY-WAITS the CPU (`wait_for_idle`) until the transfer finishes — so the CPU
 // is pinned for the whole flush and cannot poll touch. That is the "render
 // starves touch" mechanism (perf-roadmap H2).
 //
-// This driver drops the blocking `SpiDmaBus` wrapper and drives the raw
+// This driver drops the blocking `SpiDmaBus` wrapper (removed in esp-hal 1.2;
+// `SpiDma` itself is the bus now) and drives the raw
 // `SpiDma` + a single `DmaTxBuf` itself. For the common single-chunk pixel
 // write it KICKS the DMA and returns immediately, leaving CS low and the
 // transfer in flight: the CPU is free to render the next strip (and, once the
@@ -133,7 +135,7 @@ impl<'d> QspiBus<'d> {
         addr: Address,
         n: usize,
     ) {
-        let (spi, buf) = match spi.half_duplex_write(mode, cmd, addr, 0, n, buf) {
+        let (spi, buf) = match spi.half_duplex_write_buffer(mode, cmd, addr, 0, n, buf) {
             Ok(xfer) => xfer.wait(),
             Err((_e, spi, buf)) => (spi, buf),
         };
@@ -245,7 +247,7 @@ impl<'d> QspiBus<'d> {
         self.cs.set_low();
         let (spi, mut buf) = self.take_idle();
         byteswap_into(pixels, buf.as_mut_slice());
-        match spi.half_duplex_write(
+        match spi.half_duplex_write_buffer(
             DataMode::Quad,
             Command::_8Bit(0x32, DataMode::Single),
             Address::_24Bit(0x003C00, DataMode::Single),

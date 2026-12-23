@@ -208,7 +208,7 @@ pub const TICK_MS: u64 = 2000;
 /// tear down WiFi on scope exit with no compiler complaint. Check the Drop
 /// impl of any esp-radio handle before changing who owns it.
 pub async fn send_bounded(
-    esp_now: &mut EspNow<'_>,
+    esp_now: &mut EspNow,
     addr: &[u8; 6],
     data: &[u8],
 ) -> bool {
@@ -789,7 +789,7 @@ impl SmolMesh {
         n
     }
 
-    pub(crate) fn ensure_unicast_peer(esp_now: &mut EspNow<'_>, mac: [u8; 6]) {
+    pub(crate) fn ensure_unicast_peer(esp_now: &mut EspNow, mac: [u8; 6]) {
         if esp_now.peer_exists(&mac) {
             return;
         }
@@ -924,7 +924,7 @@ impl SmolMesh {
     }
 
     /// The ~2s HELLO/TIME tick. Call from the main loop; no-ops until due.
-    pub async fn tick(&mut self, esp_now: &mut EspNow<'_>, now_ms: u64, uptime_secs: u64) {
+    pub async fn tick(&mut self, esp_now: &mut EspNow, now_ms: u64, uptime_secs: u64) {
         if now_ms.saturating_sub(self.last_tick_ms) < TICK_MS {
             return;
         }
@@ -957,7 +957,7 @@ impl SmolMesh {
     /// Paced at [`ELECT_INTERVAL_MS`] rather than the 2 s HELLO tick — the
     /// election converges in tens of seconds and its inputs change slowly, so
     /// gossiping it every 2 s would be pure airtime. One fixed 61 B frame.
-    pub async fn elect_tick(&mut self, esp_now: &mut EspNow<'_>, now_ms: u64) {
+    pub async fn elect_tick(&mut self, esp_now: &mut EspNow, now_ms: u64) {
         if now_ms.saturating_sub(self.last_elect_ms) < ELECT_INTERVAL_MS {
             return;
         }
@@ -999,7 +999,7 @@ impl SmolMesh {
     /// Broadcast a DIAG record ("SMOLv1 DIAG NNN" + verbatim key=val record).
     /// The fleet gateway caches it and republishes retained to smol/<id>/diag,
     /// which is how the watch shows up in Home Assistant without MQTT.
-    pub async fn broadcast_diag(&mut self, esp_now: &mut EspNow<'_>, record: &[u8]) {
+    pub async fn broadcast_diag(&mut self, esp_now: &mut EspNow, record: &[u8]) {
         const DIAG_PREFIX: &[u8] = b"SMOLv1 DIAG ";
         let mut msg = [0u8; 250];
         msg[..DIAG_PREFIX.len()].copy_from_slice(DIAG_PREFIX);
@@ -1023,7 +1023,7 @@ impl SmolMesh {
     }
 
     /// Send one staged fragment as a broadcast RELAY frame.
-    async fn relay_send_frag(&mut self, esp_now: &mut EspNow<'_>, frag: u8) {
+    async fn relay_send_frag(&mut self, esp_now: &mut EspNow, frag: u8) {
         let off = frag as usize * RELAY_CHUNK;
         let end = (off + RELAY_CHUNK).min(self.relay_tx.total_len);
         let mut fb = [0u8; 96]; // ≤ 27-byte header + RELAY_CHUNK(64) = 91
@@ -1059,7 +1059,7 @@ impl SmolMesh {
     /// Leaf uplink: fragment `telemetry` into RELAY frames and broadcast them
     /// all, staging the message for bounded retransmit (mode.rs `relay_emit`
     /// + `stage_tx`; escalated messages ride UP2 envelopes per #64).
-    pub async fn relay_emit(&mut self, esp_now: &mut EspNow<'_>, telemetry: &[u8], now_ms: u64) {
+    pub async fn relay_emit(&mut self, esp_now: &mut EspNow, telemetry: &[u8], now_ms: u64) {
         let len = telemetry.len().min(RELAY_MAX_MSG);
         self.last_relay_emit_ms = now_ms;
         if len == 0 {
@@ -1100,7 +1100,7 @@ impl SmolMesh {
     /// Leaf uplink: retransmit the fragments a RELAYACK hasn't confirmed,
     /// bounded to RELAY_MAX_TRIES with RELAY_RETX_MS between rounds (mode.rs
     /// `relay_retransmit`). No-op once fully acked / out of tries / too soon.
-    pub async fn relay_retransmit(&mut self, esp_now: &mut EspNow<'_>, now_ms: u64) {
+    pub async fn relay_retransmit(&mut self, esp_now: &mut EspNow, now_ms: u64) {
         if !self.relay_tx.active {
             return;
         }
@@ -1141,7 +1141,7 @@ impl SmolMesh {
     /// node id + the caller's seq. Broadcast is deliberate (2-watch fleet —
     /// and a fleet-wide greeting is the charming failure mode); delivery
     /// confirmation comes back as a unicast PINGACK ([`MeshEvent::PingAck`]).
-    pub async fn send_ping(&mut self, esp_now: &mut EspNow<'_>, seq: u16) {
+    pub async fn send_ping(&mut self, esp_now: &mut EspNow, seq: u16) {
         let mut buf = [0u8; 24]; // PINGACK-sized; PING uses 21
         let n = encode_ping_frame(PING_PREFIX, self.id, seq, &mut buf);
         send_bounded(esp_now, &esp_radio::esp_now::BROADCAST_ADDRESS, &buf[..n]).await;
@@ -1153,7 +1153,7 @@ impl SmolMesh {
     /// Fire-and-forget, single frame. `text` is clipped to [`SAY_TEXT_CAP`] on a
     /// CHAR BOUNDARY (a mid-codepoint cut would make the receiver's
     /// `from_utf8` reject the whole frame and silently drop the message).
-    pub async fn send_say(&mut self, esp_now: &mut EspNow<'_>, text: &str) {
+    pub async fn send_say(&mut self, esp_now: &mut EspNow, text: &str) {
         let clipped = clip_str(text, SAY_TEXT_CAP);
         if clipped.is_empty() {
             return;
@@ -1174,7 +1174,7 @@ impl SmolMesh {
     /// Handle one received ESP-NOW payload.
     /// Broadcast a SMOLv1 FAM frame (heartbeat/handoff) for the familiar
     /// state machine. Fixed 29-byte binary frame, fleet wire format.
-    pub async fn broadcast_fam(&mut self, esp_now: &mut EspNow<'_>, f: &FamFrame) {
+    pub async fn broadcast_fam(&mut self, esp_now: &mut EspNow, f: &FamFrame) {
         let mut buf = [0u8; FAM_FRAME_LEN];
         if let Some(len) = encode_fam(f, &mut buf) {
             send_bounded(esp_now, &esp_radio::esp_now::BROADCAST_ADDRESS, &buf[..len]).await;
@@ -1185,7 +1185,7 @@ impl SmolMesh {
     /// control info and feeds the familiar's takeover weighting.
     pub async fn handle_rx(
         &mut self,
-        esp_now: &mut EspNow<'_>,
+        esp_now: &mut EspNow,
         src: [u8; 6],
         data: &[u8],
         rssi: Option<i8>,

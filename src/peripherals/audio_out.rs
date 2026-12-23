@@ -5,16 +5,17 @@
 //!
 //! The I2S TX is the full-duplex clock MASTER (`signal_loopback`): its
 //! free-running BCLK/WS is what clocks the ES7210 mic ADC. The TX therefore
-//! streams a circular DMA ring forever ([`mic_capture::silent_clock_task`]) —
-//! playback must SUBSTITUTE samples into that ring, never own or stop the
-//! transfer. This module is the substitution seam:
+//! never stops ([`mic_capture::silent_clock_task`]): idle loops silence in
+//! hardware, and a clip briefly swaps in a playback stream that must be kept
+//! fed — playback never owns the TX. This module is the sample seam:
 //!
 //! - [`play_pcm`] queues **mono 16 kHz s16le** PCM (the project-standard
 //!   format: STT, HA speaker, bridge) into a bounded channel, non-blocking.
 //! - [`PlaybackFeeder`] (driven by `silent_clock_task`'s ring top-up loop)
 //!   drains the channel, expands mono → stereo (`mic_dsp::mono_to_stereo_le`,
-//!   the TX ring runs Data16Channel16), and hands the samples to
-//!   `DmaTransferTxCircular::push`; silence otherwise.
+//!   the TX ring runs Data16Channel16), and hands the samples to the
+//!   playback stream transfer's `push` (see `mic_capture::silent_clock_task`);
+//!   silence otherwise.
 //! - [`service_amp`] (called from the main loop, which owns the amp GPIO and
 //!   the ES8311 via the shared I2C bus) sequences the speaker amp (GPIO6) +
 //!   codec power around playback: both are ON only while a clip is in flight.
@@ -83,18 +84,23 @@ pub const PLAY_CHUNK: usize = 512;
 /// `TX_RING_LEN`'s own docs record that being tried twice and reverted (16 KB in
 /// `.bss` trips the stack floor; 16 KB on the heap froze both watches).
 ///
-/// The working approach is to keep the blocking work *shorter than 48 ms* —
+/// The working approach is to keep the blocking work comfortably *shorter than
+/// 48 ms* (the usable margin is a few descriptors less, see [`TX_RING_LEN`]) —
 /// partial rendering, small fixed dirty regions — or to move the repaint out of
 /// the audio window entirely (`ping_visual_due` in `main.rs`). See
 /// `net::story_play::PAINT_BUDGET_MS`, which enforces the former with a measured,
 /// self-disabling gate.
 pub const PLAY_QUEUE_DEPTH: usize = 8;
 
-/// The TX clock ring in STEREO bytes: 3 descriptors × `STEREO_CHUNK` = 3072 B
-/// ≈ 48 ms @ 16 kHz stereo s16le (64,000 B/s). Same 3-descriptor circular
-/// geometry as the mic RX ring (whole-descriptor `available()` growth, no
-/// partial windows). It lives in a `StaticCell` — `TX_RING` in `main.rs` — so
-/// it is `.bss`, NOT the heap.
+/// The TX playback ring in STEREO bytes: 3 × `STEREO_CHUNK` = 3072 B
+/// ≈ 48 ms @ 16 kHz stereo s16le (64,000 B/s), the same length as the mic RX
+/// ring. Since esp-hal 1.2 it is a `DmaTxStreamBuf` cut into 12 descriptors of
+/// `mic_capture::STREAM_DESC_LEN` (256 B = 4 ms). It is the
+/// `dma_tx_stream_buffer!` static in `main.rs` — `.bss`, NOT the heap.
+///
+/// 48 ms is the ring's LENGTH. The executor stall it survives is a few
+/// descriptors less, because the DMA fetches descriptors ahead (see
+/// `STREAM_DESC_LEN`). Every "48 ms" in this module reads that way.
 ///
 /// # Do not grow this ring
 ///
@@ -123,7 +129,7 @@ pub const PLAY_QUEUE_DEPTH: usize = 8;
 pub const TX_RING_LEN: usize = 3 * STEREO_CHUNK;
 
 /// Post-clip silence padding in STEREO bytes: one full ring (guarantees every
-/// ring byte is re-zeroed — the idle-ring invariant) + one descriptor of DAC
+/// ring byte is re-zeroed — the idle-ring invariant) + one `STEREO_CHUNK` of DAC
 /// flush ≈ 64 ms. Also bridges same-length underrun gaps in a streamed source
 /// without dropping the amp between chunks.
 const TAIL_STEREO_BYTES: usize = TX_RING_LEN + STEREO_CHUNK;
@@ -691,9 +697,9 @@ impl PlaybackFeeder {
         // stream the queue is the only copy of audio that arrived over the
         // network — draining it throws away speech that was never played. This
         // distinction is the difference between the chime resuming and walkie-talkie
-        // RX being silent: `Late` fires on any >48 ms stall, the watchface repaints
-        // full-frame (~200 ms) at 1 Hz, so an unconditional drain kills reception
-        // roughly once per second.
+        // RX being silent: `Late` fires on any stall near the 48 ms ring, the
+        // watchface repaints full-frame (~200 ms) at 1 Hz, so an unconditional
+        // drain kills reception roughly once per second.
         if !stream_live() {
             while PLAYBACK.try_receive().is_ok() {}
         }

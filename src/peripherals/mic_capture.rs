@@ -1,8 +1,8 @@
-//! MC2 — mic capture: ES8311 ADC → I2S RX (circular DMA) → mono PCM chunks.
+//! MC2 — mic capture: ES8311 ADC → I2S RX (stream DMA) → mono PCM chunks.
 //!
 //! Non-main.rs half of voice capture. Provides:
 //!  - [`mic_capture_task`]: an embassy task that owns the built `I2sRx`, drains
-//!    the circular DMA ring, extracts one channel to mono (16 kHz 16-bit LE),
+//!    the stream DMA ring, extracts one channel to mono (16 kHz 16-bit LE),
 //!    and pushes chunks into [`MIC_CHANNEL`] while [`RECORDING`] is set.
 //!  - [`MicPcmSource`]: a [`voice_stt::PcmSource`] over the channel, so
 //!    `voice_stt::stream_utterance` drains captured audio straight to the STT
@@ -10,10 +10,10 @@
 //!
 //! The I2S RX peripheral + DMA ring are peripheral-owned, so MC5 constructs them
 //! in main.rs and spawns [`mic_capture_task`] (see the module docs / hand-off
-//! snippet). RX uses the blocking circular API polled from the task. The TX
+//! snippet). RX uses the blocking stream API polled from the task. The TX
 //! side lives in [`silent_clock_task`]: the always-running full-duplex clock
 //! master, which since v0.8.5 doubles as the playback seam (`audio_out`,
-//! issue #23) — SFX samples are substituted into its circular ring.
+//! issue #23) — a clip swaps its idle silence loop for a fed playback stream.
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
 
@@ -32,9 +32,12 @@ use embassy_time::{Duration, Timer};
 // path (has-audio-out, C6 + S3); the RX half (mic_capture_task) is the capture
 // path (has-audio-in, C6 only for now — the S3's ES8311-ASDOUT capture is phase 2).
 #[cfg(feature = "has-audio-out")]
-use esp_hal::i2s::master::I2sTx;
+use esp_hal::{
+    dma::{DmaLoopBuf, DmaTxStreamBuf},
+    i2s::master::{I2sTx, I2sTxDmaTransfer},
+};
 #[cfg(feature = "has-audio-in")]
-use esp_hal::i2s::master::I2sRx;
+use esp_hal::{dma::DmaRxStreamBuf, i2s::master::I2sRx};
 use esp_hal::Blocking;
 use heapless::Vec;
 
@@ -51,12 +54,39 @@ pub const MIC_PGA_GAIN: u8 = 0x0A;
 pub const MONO_CHUNK: usize = 512;
 /// The stereo read that yields one `MONO_CHUNK` (2× — interleaved L/R).
 pub const STEREO_CHUNK: usize = MONO_CHUNK * 2;
-/// Circular RX DMA ring. Sized so esp-hal's circular special-case (len <= CHUNK*2)
-/// splits it into exactly 3 descriptors of MIC_RING_LEN/3 = STEREO_CHUNK bytes each.
-/// That makes `available()` grow in whole STEREO_CHUNK units and lets the capture task
-/// pop the ENTIRE available amount into a ring-sized buffer with no partial-window
-/// remainder. 3072 B = 3 × 1024 ≈ 48 ms @16k stereo. MC5 allocates this static.
+/// RX capture stream ring: 3 × STEREO_CHUNK = 3072 B ≈ 48 ms @ 16 kHz stereo.
+/// Allocated once in main.rs with `dma_rx_stream_buffer!`.
 pub const MIC_RING_LEN: usize = STEREO_CHUNK * 3;
+/// DMA descriptor size for BOTH I2S stream rings (mic RX, playback TX): 256 B
+/// = 4 ms, so 12 descriptors per 3072 B ring. Ring lengths are unchanged from
+/// esp-hal 1.1; only the descriptor granularity moved.
+///
+/// Two constraints. Correctness: esp-hal 1.2's stream buffers refuse fewer than
+/// 4 descriptors (`Dma{Rx,Tx}StreamBuf::new` → `InsufficientDescriptors`,
+/// esp-hal#2269) and the macros `unwrap()` that, i.e. panic at boot. Margin: the
+/// GDMA fetches descriptors ahead of the data, latching each `next` pointer as
+/// it goes, so a descriptor linked on behind one it has already fetched comes
+/// too late. The stall a ring survives is therefore its length minus a few
+/// DESCRIPTORS: coarse ones would eat most of the 48 ms, and
+/// `story_play::PAINT_BUDGET_MS` (30 ms) relies on having it.
+pub const STREAM_DESC_LEN: usize = 256;
+const _: () = assert!(
+    MIC_RING_LEN / STREAM_DESC_LEN >= 4
+        && MIC_RING_LEN % STREAM_DESC_LEN == 0
+        && STREAM_DESC_LEN % 4 == 0
+);
+#[cfg(feature = "has-audio-out")]
+const _: () = assert!(
+    crate::peripherals::audio_out::TX_RING_LEN / STREAM_DESC_LEN >= 4
+        && crate::peripherals::audio_out::TX_RING_LEN % STREAM_DESC_LEN == 0
+);
+/// Idle silence loop: 256 B = 64 whole stereo frames (4 ms), one self-linked
+/// descriptor. The content is all zeros, so the length only sets how often the
+/// DMA re-reads that descriptor; it must stay a multiple of the 4-byte frame.
+#[cfg(feature = "has-audio-out")]
+pub const IDLE_LOOP_LEN: usize = 256;
+#[cfg(feature = "has-audio-out")]
+const _: () = assert!(IDLE_LOOP_LEN % 4 == 0);
 /// Channel depth (chunks buffered between the capture task and the streamer).
 pub const MIC_CHANNEL_DEPTH: usize = 8;
 
@@ -102,115 +132,160 @@ pub const GAIN_STEPS_DB: [u8; 7] = [0, 3, 6, 9, 12, 15, 18];
 /// peripheral, which permanently stalls the continuous silent-TX DMA (the shared
 /// mic clock) and the RX capture DMA — after the first watchface AOD the mic
 /// goes dead and never recovers. The main loop sets both true after every
-/// light-sleep wake; [`silent_clock_task`] and [`mic_capture_task`] drop and
+/// light-sleep wake; [`silent_clock_task`] and [`mic_capture_task`] stop and
 /// re-arm their transfers so the full-duplex clock + capture come back.
+/// [`silent_clock_task`] also raises `RX_REARM` itself after each playback session.
 pub static CLOCK_REARM: AtomicBool = AtomicBool::new(false);
 pub static RX_REARM: AtomicBool = AtomicBool::new(false);
 
 /// Session poll cadence: how often the ring is topped up while a clip plays.
-/// Descriptors complete every 16 ms; 4 ms keeps the substitution responsive
-/// with wide margin against `Late` (needs a > 48 ms stall to lose the ring).
+/// Descriptors complete every 4 ms, so each poll refills about one. The ring is
+/// 48 ms; the stall it survives is a few descriptors less (see
+/// [`STREAM_DESC_LEN`]).
 const PUSH_POLL_MS: u64 = 4;
 
-/// Shared-clock generator + playback seam: a continuous circular TX that is
-/// SILENT except while a queued SFX clip plays (issue #23). TX is the I2S
+/// No captured data for this long while armed = the RX stream stopped; re-arm.
+#[cfg(feature = "has-audio-in")]
+const RX_STALL_MS: u64 = 250;
+
+/// Shared-clock generator + playback seam: a continuous TX that is SILENT
+/// except while a queued SFX clip plays (issue #23). TX is the I2S
 /// master (`signal_loopback`), so this free-runs BCLK/WS and lets the mic ADC
 /// clock data onto ASDOUT while RX slaves to it. Owns `i2s_tx`; re-arms on
 /// [`CLOCK_REARM`] (see its docs) so the clock survives AOD light sleep.
 ///
-/// # Playback mechanics (why sessions re-arm the transfer)
+/// # Playback mechanics (esp-hal 1.2)
 ///
-/// esp-hal 1.1.1's `DmaTransferTxCircular` push-state has a one-way trap: the
-/// C6 GDMA runs the circular chain with `check_owner=false` (the ring loops in
-/// HARDWARE forever — the clock physically cannot stop) but `auto_write_back=
-/// true`, so consumed descriptors flip to CPU-owned. Only `push()` flips them
-/// back — and once ALL descriptors are CPU-owned (one un-pushed ring lap,
-/// i.e. always after ~48 ms of idle), `available()`/`push()` return
-/// `DmaError::Late` forever. Pushing into the long-idle transfer is therefore
-/// impossible by construction, and keeping the state alive by pushing silence
-/// nonstop would let any executor stall > one ring lap (heavy Slint render,
-/// blocking flash op) poison the state mid-capture.
+/// Idle is a `DmaLoopBuf` of silence ([`IDLE_LOOP_LEN`]): one self-linked
+/// descriptor the DMA replays forever in hardware, so BCLK/WS free-run with no
+/// CPU (the shared mic clock) exactly as the 1.1 circular ring did. A clip opens
+/// a session:
+/// stop the loop transfer, start a `DmaTxStreamBuf` transfer, and keep it fed
+/// every `PUSH_POLL_MS` via [`audio_out::PlaybackFeeder`] (clip samples, then
+/// the scrubbing silence tail). A stream chain is NULL-terminated: if the
+/// executor stalls for about the ring's length (48 ms, less a few descriptors:
+/// see [`STREAM_DESC_LEN`]; e.g. a full-frame repaint), the DMA reaches the end
+/// and stops, the TX FIFO drains and the I2S goes idle (`tx_stop_en`) —
+/// `is_done()` (`STATE.tx_idle`, the same signal a finite write completes on) is
+/// the old `Late`. The session then resyncs a long clip (#58 chime) or abandons
+/// a queued one, and the idle loop re-arms.
+/// Every switch is the same sub-millisecond stop/start the old re-arm used.
 ///
-/// So the task idles HANDS-OFF — exactly the proven pre-v0.8.5 behavior, no
-/// `available()` polling, the DMA replays the (all-zero) ring — and each
-/// playback session opens with a deliberate drop + `write_dma_circular`
-/// re-arm to reset the push-state. That re-arm is the same sub-millisecond
-/// stop/start the AOD [`CLOCK_REARM`] recovery has always used, and it lands
-/// inside the half-duplex window: `audio_out::play_pcm` sets
-/// [`audio_out::PLAYBACK_ACTIVE`] before the session opens, so the mic is
-/// already discarding. The ring is all-silence whenever idle (the feeder's
-/// tail scrubs it — see `audio_out`), so the fresh transfer replays silence.
+/// Opening a session lands inside the half-duplex window (`PLAYBACK_ACTIVE` is
+/// already set), but CLOSING one does not: the feeder clears `PLAYBACK_ACTIVE`
+/// as it pushes the last of the tail, before the stream is stopped, so the mic
+/// is live again when BCLK/WS break off and restart. That could slip the RX's
+/// L/R slot alignment, so once the idle loop is running after a session this
+/// task raises [`RX_REARM`] and the capture restarts on the new clock.
 ///
-/// During a session the loop polls every [`PUSH_POLL_MS`] and tops the ring
-/// up via [`audio_out::PlaybackFeeder`]: clip samples (mono → stereo) while
-/// staged, silence otherwise. Any `Late`/DMA error mid-session aborts the
-/// clip and re-arms — the mic clock always comes back.
+/// A fresh stream transfer first plays the ring's existing contents (~48 ms):
+/// silence after a clean session (the feeder's tail scrubs it), possibly
+/// stale clip bytes after an aborted one — the same property the 1.1 ring
+/// had. The feeder's pushes land in descriptors as the DMA frees them.
+///
+/// Transfers own the driver in 1.2: `stop()` hands back `(I2sTx, buffer)`.
+/// Never `drop` a transfer — that drops the driver with it.
 #[cfg(feature = "has-audio-out")]
 #[embassy_executor::task]
-pub async fn silent_clock_task(mut i2s_tx: I2sTx<'static, Blocking>, ring: &'static [u8]) {
+pub async fn silent_clock_task(
+    i2s_tx: I2sTx<'static, Blocking>,
+    idle_loop: DmaLoopBuf,
+    play_ring: DmaTxStreamBuf,
+) {
     use crate::peripherals::audio_out::{self, PlaybackFeeder};
 
     let mut feeder = PlaybackFeeder::new();
-    // A clip chunk received during idle-wait; opens a session on the NEXT
-    // (fresh) transfer armed at the top of the loop.
+    // A clip chunk received while idle; opens a session on the next pass.
     let mut pending: Option<audio_out::PcmChunk> = None;
+    // The driver and both buffers shuttle between transfers by value.
+    let mut tx = Some(i2s_tx);
+    let mut idle_buf = Some(idle_loop);
+    let mut play_buf = Some(play_ring);
+    // A session broke the clock: re-sync the mic RX once idle is back up.
+    let mut resync_rx = false;
     loop {
-        let mut xfer = match i2s_tx.write_dma_circular(&ring) {
-            Ok(x) => x,
-            Err(_) => {
-                Timer::after(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        // === Playback session (fresh transfer → clean push-state) ===
+        // === Playback session (fresh stream transfer per clip) ===
         if let Some(first) = pending.take() {
+            resync_rx = true;
+            // Hand the chunk over BEFORE the write: held across the error
+            // branch's await it would be stored in the task future (static RAM).
+            // `abort()` drops it again if the write fails.
             feeder.begin(first);
+            let mut xfer = match tx.take().unwrap().write(play_buf.take().unwrap()) {
+                Ok(x) => x,
+                Err((_e, t, b)) => {
+                    tx = Some(t);
+                    play_buf = Some(b);
+                    feeder.abort();
+                    Timer::after(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
             let clean = loop {
+                // Sleep FIRST: the fresh ring is full (nothing to top up until
+                // the first descriptor drains, ~4 ms), and `tx_idle` may still
+                // read 1 for a few I2S clocks after `tx_start` — checking
+                // `is_done()` immediately could see a false "ran dry".
+                Timer::after(Duration::from_millis(PUSH_POLL_MS)).await;
                 if CLOCK_REARM.swap(false, Ordering::Relaxed) {
-                    break false; // light-sleep gated the clock mid-clip
+                    break false; // light sleep gated the clock mid-clip
                 }
                 if !top_up(&mut xfer, &mut feeder) {
-                    break false; // Late/DMA error (executor stalled > ring)
+                    break false; // ring ran dry: executor stalled ~a ring
                 }
                 if feeder.is_idle() {
-                    break true; // clip + tail pushed; ring scrubbed to silence
+                    break true; // clip + silence tail pushed; ring is silence
                 }
-                Timer::after(Duration::from_millis(PUSH_POLL_MS)).await;
             };
+            let (t, b) = xfer.stop();
+            tx = Some(t);
+            play_buf = Some(b);
             if !clean {
-                // A long clip (the #58 ping chime) SURVIVES a DMA error; only a
+                // A long clip (the #58 ping chime) SURVIVES a stall; only a
                 // queue-fed clip is abandoned.
                 //
                 // Why this matters: a received ping wakes the screen and forces a
                 // full-frame repaint (~200 ms measured) — four times the 48 ms
-                // ring — so `top_up` reliably hits `Late` on exactly the path the
+                // ring — so the stream reliably runs dry on exactly the path the
                 // chime exists for. The old unconditional `abort()` threw the
                 // melody away, so a real ping made NO sound and logged NOTHING,
                 // while the debug console's identical `play_chime()` worked
                 // perfectly because nothing repaints after it.
                 if feeder.resync() {
-                    // Melody still has bytes left: re-arm and keep streaming from
-                    // where LONG_CLIP left off. `pending` stays None — the feeder
-                    // pulls the next chunk itself.
-                    drop(xfer);
+                    // Melody still has bytes left: re-open a session and keep
+                    // streaming from where LONG_CLIP left off.
                     Timer::after(Duration::from_millis(2)).await;
                     pending = audio_out::next_resume_chunk();
                     continue;
                 }
                 feeder.abort();
-                drop(xfer); // stop the poisoned/stalled transfer …
                 Timer::after(Duration::from_millis(2)).await;
-                continue; // … and re-arm a fresh clock immediately
             }
         }
-        // === Idle: hands off the running transfer (see doc-comment) ===
-        // The DMA loops the silent ring in hardware; wake on the next queued
-        // clip (instant) or a CLOCK_REARM (polled) — both re-arm the transfer.
+        // === Idle: silence loops in hardware; hands off ===
+        let xfer = match tx.take().unwrap().write(idle_buf.take().unwrap()) {
+            Ok(x) => x,
+            Err((_e, t, b)) => {
+                tx = Some(t);
+                idle_buf = Some(b);
+                Timer::after(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        if resync_rx {
+            resync_rx = false;
+            // Harmless without `has-audio-in`: nothing reads the flag there.
+            RX_REARM.store(true, Ordering::Relaxed);
+        }
+        // Wake on the next queued clip (instant) or a CLOCK_REARM (polled) —
+        // both stop the loop; the clip opens a session, the re-arm restarts it.
         match select(audio_out::next_clip(), rearm_requested()).await {
             Either::First(chunk) => pending = Some(chunk),
-            Either::Second(()) => {}
+            Either::Second(()) => {} // post-light-sleep: re-arm the loop
         }
-        drop(xfer); // stop the stalled/stale transfer; the outer loop re-arms
+        let (t, b) = xfer.stop();
+        tx = Some(t);
+        idle_buf = Some(b);
         Timer::after(Duration::from_millis(2)).await;
     }
 }
@@ -222,32 +297,32 @@ async fn rearm_requested() {
     }
 }
 
-/// Push everything the DMA has consumed back into the circular TX ring —
-/// clip samples while the feeder has them staged, silence otherwise. Returns
-/// false on a DMA error (`Late` after an executor stall — caller re-arms).
+/// Top the playback stream up with everything the DMA has consumed: clip
+/// samples while the feeder has them, silence otherwise. Returns false if the
+/// stream already ran dry (the DMA stopped at the chain's end — the 1.1
+/// `Late`), so the caller ends the session.
 ///
-/// `available()` grows in whole ring-descriptor units (`STEREO_CHUNK`), so
-/// the stage buffer drains it in ≤ one-descriptor slices; `& !3` guards whole
-/// stereo frames. Plain fn (not async) so the 1 KB stage stays off the
-/// statically-allocated task future.
+/// `available_bytes()` grows as descriptors drain, so the stage buffer takes
+/// it in ≤ STEREO_CHUNK slices; `& !3` guards whole stereo frames. Plain fn
+/// (not async) so the 1 KB stage stays off the statically-allocated task
+/// future.
 #[cfg(feature = "has-audio-out")]
 fn top_up(
-    xfer: &mut esp_hal::dma::DmaTransferTxCircular<'_, I2sTx<'static, Blocking>>,
+    xfer: &mut I2sTxDmaTransfer<'static, Blocking, DmaTxStreamBuf>,
     feeder: &mut crate::peripherals::audio_out::PlaybackFeeder,
 ) -> bool {
+    if xfer.is_done() {
+        return false;
+    }
     let mut stage = [0u8; STEREO_CHUNK];
     loop {
-        let avail = match xfer.available() {
-            Ok(a) => a,
-            Err(_) => return false,
-        };
-        let n = avail.min(STEREO_CHUNK) & !3;
+        let n = xfer.available_bytes().min(STEREO_CHUNK) & !3; // whole stereo frames
         if n == 0 {
             return true;
         }
         feeder.fill_stereo(&mut stage[..n]);
-        if xfer.push(&stage[..n]).is_err() {
-            return false;
+        if xfer.push(&stage[..n]) < n {
+            return false; // short push would drop audio the feeder already gave up
         }
     }
 }
@@ -289,85 +364,107 @@ async fn recording_cleared() {
     }
 }
 
-/// Capture task: drain the ES8311 ADC over I2S RX circular DMA into mono chunks.
+/// Capture task: drain the ES8311 ADC over I2S RX stream DMA into mono chunks.
 ///
-/// Owns the built `I2sRx` + the `'static` DMA ring. Runs forever: while
+/// Owns the built `I2sRx` + the DMA stream ring. Runs forever: while
 /// [`RECORDING`] it pops stereo frames, extracts mono, and `try_send`s chunks
 /// (dropping on channel-full = shed oldest audio under backpressure); while idle
-/// it drains-and-discards so the circular ring never overflows.
+/// it drains-and-discards so the ring never fills and stops.
 #[cfg(feature = "has-audio-in")]
 #[embassy_executor::task]
 pub async fn mic_capture_task(
-    mut i2s_rx: I2sRx<'static, Blocking>,
-    ring: &'static mut [u8; MIC_RING_LEN],
+    i2s_rx: I2sRx<'static, Blocking>,
+    ring: DmaRxStreamBuf,
     sender: embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, MicChunk, MIC_CHANNEL_DEPTH>,
 ) {
-    // Circular RX with FULL-DRAIN + OVERRUN RECOVERY. esp-hal's DmaTransferRxCircular
-    // has two traps this navigates:
-    //  (1) `pop(buf)` returns Err(BufferTooSmall) unless buf.len() >= the *entire*
-    //      currently-available amount, and `available()` grows in whole-descriptor
-    //      (STEREO_CHUNK) units. Popping into a small STEREO_CHUNK buffer therefore
-    //      fails the instant one descriptor completes — the consumer never receives
-    //      bytes (the real zero-PCM cause). So we pop the WHOLE ring's worth into
-    //      `popbuf` (ring-sized) and process it in STEREO_CHUNK windows. MIC_RING_LEN
-    //      = 3×STEREO_CHUNK, so a pop is always a whole number of windows (no partial
-    //      remainder → no dropped samples).
-    //  (2) once the ring laps (all descriptors CPU-owned) `available()`/`pop()` return
-    //      Err(Late) permanently, and pop() is the only thing that re-arms descriptors
-    //      (owner → DMA). Draining the full amount every tick keeps the ring empty so
-    //      this never happens in steady state; the outer loop re-arms via a fresh
-    //      read_dma_circular if it ever does (e.g. a one-off startup stall).
+    // esp-hal 1.2 stream RX, consumed in WHOLE DESCRIPTORS only.
     //
-    // WriteBuffer needs a `&'static mut`, so re-materialise one from the (truly
-    // 'static) ring by raw pointer on each restart; the previous transfer is always
-    // dropped first, so there is never an aliasing `&mut`.
+    // Do NOT use `pop` (or consume part of a descriptor) here. In 1.2.x the
+    // view's `peek` forgets the read offset when it is on the ring's LAST
+    // descriptor, so after a partial consume it replays that descriptor's start
+    // and drops its end (esp-hal PR #6590, fixed in 1.3.0). Fixed-size windows
+    // do land there: `read()` arms a periodic RX EOF that closes a descriptor
+    // short, which shifts every later window off the descriptor boundaries.
+    // `peek().len().min(STREAM_DESC_LEN)` at offset 0 is exactly one descriptor,
+    // full or short, and consuming all of it keeps the offset at 0.
+    //
+    // Short descriptors mean a descriptor boundary is NOT always a stereo-frame
+    // boundary, so bytes are reassembled in `stage` and only whole STEREO_CHUNK
+    // windows are used or discarded. `fill` is reset only by a re-arm; dropping
+    // a partial window anywhere else would slip the L/R framing.
+    //
+    // If we fall a ring behind (executor stall of ~48 ms), the chain fills and
+    // the DMA stops at its NULL end. Detected two ways, recovered by stop() +
+    // re-arm (the 1.1 `Late` → re-arm, stale ring discarded):
+    //  - overrun: more bytes available than all-but-one descriptor can hold, so
+    //    EVERY descriptor is CPU-owned. Exact, not just sufficient, because EOFs
+    //    are further apart (>= ~4 KB) than the ring is long: at most one of the
+    //    descriptors in it is short.
+    //  - no data for RX_STALL_MS: the catch-all (the DMA had already fetched the
+    //    chain's end when we relinked behind it, a clock that never came back).
+    // NOT `is_done()`: on RX it reads the latched I2S `rx_done` raw interrupt,
+    // which marks the RX_EOF_NUM count (how a finite read completes), not a
+    // stopped stream — it can latch on a healthy stream and would force
+    // needless restarts.
     // NOTE (mic topology fix): the ES8311 record path is enabled in main.rs (enable_adc)
     // and clocked by the continuous SILENT full-duplex TX — signal_loopback=true makes the
     // SoC TX the single BCLK/WS master and this RX slaves to it. The earlier "HW-blocked"
     // verdict was OVERTURNED: vendor firmware captured JP's voice, proving the mic HW is
     // fine; the gap was the serial-clock topology, now fixed. This RX pipeline (DMA drain
-    // + frame flow) was already proven end-to-end and is unchanged.
-    let ring_ptr: *mut [u8; MIC_RING_LEN] = ring;
-    let mut popbuf = [0u8; MIC_RING_LEN]; // holds a full ring's worth (max available)
+    // + frame flow) was already proven end-to-end; see silent_clock_task for the clock.
+    let mut rx = Some(i2s_rx);
+    let mut buf = Some(ring);
+    // Reassembly buffer: up to one window less a byte, plus one descriptor.
+    let mut stage = [0u8; STEREO_CHUNK + STREAM_DESC_LEN];
     'restart: loop {
-        let ring_ref: &'static mut [u8; MIC_RING_LEN] = unsafe { &mut *ring_ptr };
-        let mut xfer = match i2s_rx.read_dma_circular(ring_ref) {
+        let mut xfer = match rx.take().unwrap().read(buf.take().unwrap()) {
             Ok(x) => x,
-            Err(_) => {
+            Err((_e, r, b)) => {
+                rx = Some(r);
+                buf = Some(b);
                 Timer::after(Duration::from_millis(50)).await;
                 continue 'restart; // RX DMA failed to start; retry
             }
         };
+        let mut last_data = embassy_time::Instant::now();
+        let mut fill = 0; // bytes staged; a fresh transfer starts frame-aligned
         loop {
-            // Re-arm after an AOD light-sleep wake gated the RX DMA (a stalled
-            // ring can sit at available()==0 forever, never hitting the Err path).
+            // Re-arm after an AOD light-sleep wake gated the RX DMA, or after a
+            // playback session restarted the clock (see silent_clock_task).
             if RX_REARM.swap(false, Ordering::Relaxed) {
-                break; // → 'restart re-arms read_dma_circular
+                break;
             }
-            let avail = match xfer.available() {
-                Ok(n) => n,
-                Err(_) => break, // Late/overrun → drop xfer & re-arm the descriptor chain
-            };
-            if avail == 0 {
+            if xfer.available_bytes() > MIC_RING_LEN - STREAM_DESC_LEN {
+                break; // overrun: chain full, DMA stopped — discard + re-arm
+            }
+            // Exactly one descriptor (see above); 0 = nothing complete yet.
+            let data = xfer.peek();
+            let n = data.len().min(STREAM_DESC_LEN);
+            stage[fill..fill + n].copy_from_slice(&data[..n]);
+            if n == 0 {
+                if last_data.elapsed() > Duration::from_millis(RX_STALL_MS) {
+                    break; // armed but silent: the stream stopped
+                }
+                // Recycle a zero-length CPU-owned head descriptor (`peek` reads
+                // it as "no data", so it would block the ring); a no-op when the
+                // head is DMA-owned or has since filled.
+                xfer.consume(0);
                 Timer::after(Duration::from_millis(4)).await;
                 continue;
             }
-            // Pop the ENTIRE available amount — popbuf is ring-sized so it always fits,
-            // and pop() re-arms every consumed descriptor (owner → DMA), preventing lap.
-            let n = match xfer.pop(&mut popbuf[..]) {
-                Ok(n) => n,
-                Err(_) => break, // BufferTooSmall can't happen (popbuf = ring); a Late → re-arm
-            };
-            // Half-duplex (#23): while a clip plays, the mic would only hear
-            // the speaker (no AEC on the C6) — discard the windows outright.
-            if crate::peripherals::audio_out::PLAYBACK_ACTIVE.load(Ordering::Relaxed)
-                || (!RECORDING.load(Ordering::Relaxed) && !METER.load(Ordering::Relaxed))
-            {
-                continue; // idle/suppressed: popped = drained + re-armed; discard
+            xfer.consume(n);
+            fill += n;
+            last_data = embassy_time::Instant::now();
+            if fill < STEREO_CHUNK {
+                continue;
             }
-            let mut off = 0;
-            while off + STEREO_CHUNK <= n {
-                let window = &popbuf[off..off + STEREO_CHUNK];
+            // Half-duplex (#23): while a clip plays, the mic would only hear
+            // the speaker (no AEC on the C6) — discard the window outright.
+            // Idle/suppressed windows are drained and discarded the same way.
+            let discard = crate::peripherals::audio_out::PLAYBACK_ACTIVE.load(Ordering::Relaxed)
+                || (!RECORDING.load(Ordering::Relaxed) && !METER.load(Ordering::Relaxed));
+            if !discard {
+                let window = &stage[..STEREO_CHUNK];
                 let mut mono_buf = [0u8; MONO_CHUNK];
                 let m = voice_stt::stereo_to_mono_le(window, &mut mono_buf, MIC_RIGHT_CHANNEL);
                 // Apply user digital gain (Q8) IN-PLACE so both the meter and the STT
@@ -421,9 +518,13 @@ pub async fn mic_capture_task(
                 if let Ok(chunk) = MicChunk::from_slice(&mono_buf[..m]) {
                     let _ = sender.try_send(chunk); // drop on full = shed oldest audio (bounded latency)
                 }
-                off += STEREO_CHUNK;
             }
+            // Used or discarded, the window is done: keep the remainder.
+            stage.copy_within(STEREO_CHUNK..fill, 0);
+            fill -= STEREO_CHUNK;
         }
-        // xfer dropped here → outer loop re-arms the transfer (recover from overrun)
+        let (r, b) = xfer.stop();
+        rx = Some(r);
+        buf = Some(b);
     }
 }

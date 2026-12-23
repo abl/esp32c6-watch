@@ -161,9 +161,9 @@ async fn main(_spawner: Spawner) -> ! {
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 56 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    let sw_interrupt =
-        esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, sw_interrupt.software_interrupt0);
+    // esp-rtos 0.4: start takes the FROM_CPU_INTR0 singleton directly
+    // (SoftwareInterruptControl was removed in esp-hal 1.2).
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     println!("=== slint-demo (C6 AMOLED, Slint software renderer) ===");
 
@@ -199,6 +199,12 @@ async fn main(_spawner: Spawner) -> ! {
         .with_sio2(peripherals.GPIO3)
         .with_sio3(peripherals.GPIO4)
         .with_dma(peripherals.DMA_CH0);
+    // esp-hal 1.1.1 parity: set SPI2.clk_gate.mst_clk_sel (1.1.1 set it; 1.2.3
+    // never does on the C6). May be inert here; see the note in main.rs. Remove
+    // only after an on-watch frame-time comparison.
+    esp_hal::peripherals::SPI2::regs()
+        .clk_gate()
+        .modify(|_, w| w.mst_clk_sel().set_bit());
     let cs = Output::new(peripherals.GPIO5, Level::High, OutputConfig::default());
     let reset = Output::new(peripherals.GPIO11, Level::High, OutputConfig::default());
     let mut display = Co5300Display::new(QspiBus::new(spi, cs), reset);

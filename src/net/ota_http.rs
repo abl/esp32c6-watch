@@ -36,7 +36,6 @@ use alloc::{format, vec};
 use embassy_net::{tcp::TcpSocket, Ipv4Address, Stack};
 use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex as BlockingMutex};
 use embassy_time::{with_timeout, Duration};
-use embedded_storage::Storage;
 use esp_bootloader_esp_idf::ota::{Ota, OtaImageState};
 use esp_bootloader_esp_idf::partitions::{
     self, AppPartitionSubType, DataPartitionSubType, PartitionType,
@@ -99,7 +98,7 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 /// "stalled (20s, no data)" (server/link went quiet mid-transfer) vs
 /// "timeout (5 min overall)" (transfer alive but too slow to finish).
 const STALL_TIMEOUT: Duration = Duration::from_secs(20);
-/// Flash write granularity: one 4 KiB sector per `Storage::write`.
+/// Flash write granularity: one 4 KiB sector per `FlashRegion::write`.
 const CHUNK: usize = 4096;
 /// Progress log granularity.
 const LOG_STEP: u32 = 64 * 1024;
@@ -256,7 +255,7 @@ async fn run(
     // The returned table borrows `pt_mem`, NOT the flash handle (same pattern
     // as the boot-time scan in main.rs), so the lock guards can stay scoped.
     let mut pt_mem = vec![0u8; partitions::PARTITION_TABLE_MAX_LEN];
-    let pt = partitions::read_partition_table(&mut *flash.lock().await, &mut pt_mem)
+    let pt = flash.lock().await.read_partition_table(&mut pt_mem[..])
         .map_err(|_| "partition table read failed")?;
 
     let otadata = pt
@@ -297,8 +296,8 @@ async fn run(
         .ok_or("target ota slot missing")?;
     // Belt and braces (#55): whatever the selection above computed, refuse
     // outright if the write target is the partition we are executing from.
-    // (The FlashMutex's GuardedFlash range-check backstops this again at
-    // every individual write.)
+    // (The per-chunk `GuardedFlash::region` grant backstops this again
+    // before every chunk write.)
     if target_entry.offset() == booted.offset() {
         // "refused:" PREFIX, not suffix — net_task classifies terminal errors by
         // e.starts_with("refused:"), and a suffix reads identically to a human
@@ -440,7 +439,9 @@ async fn run(
                     // One 4 KB sector per lock: a concurrent config save waits at
                     // most one program cycle, never the whole download.
                     let mut f = flash.lock().await;
-                    let mut region = target_entry.as_embedded_storage(&mut *f);
+                    let Ok(mut region) = f.region(target_entry) else {
+                        break 'net Err("refused: target slot not writable (#55 guard)");
+                    };
                     if region.write(flashed, &chunk[..chunk_len]).is_err() {
                         break 'net Err("flash write failed");
                     }
@@ -491,7 +492,7 @@ async fn run(
     // --- Image fully written: flip otadata to the new slot --------------------
     {
         let mut f = flash.lock().await;
-        let region = otadata.as_embedded_storage(&mut *f);
+        let region = f.region(otadata).map_err(|_| "otadata not writable (#55 guard)")?;
         let mut ota = Ota::new(region, 2).map_err(|_| "otadata invalid")?;
         ota.set_current_app_partition(target)
             .map_err(|_| "otadata slot switch failed")?;
@@ -520,10 +521,10 @@ async fn run(
 /// nothing to do (already `Valid`/`Invalid`, or a factory layout with no
 /// otadata). Never touches flash beyond the otadata select entry.
 pub fn mark_valid_if_pending(
-    flash: &mut impl embedded_storage::Storage,
+    flash: &mut crate::guarded_flash::GuardedFlash,
 ) -> Result<bool, &'static str> {
     let mut pt_mem = vec![0u8; partitions::PARTITION_TABLE_MAX_LEN];
-    let pt = partitions::read_partition_table(flash, &mut pt_mem)
+    let pt = flash.read_partition_table(&mut pt_mem[..])
         .map_err(|_| "partition table read failed")?;
 
     let Some(otadata) = pt
@@ -534,7 +535,7 @@ pub fn mark_valid_if_pending(
         return Ok(false);
     };
 
-    let region = otadata.as_embedded_storage(flash);
+    let region = flash.region(otadata).map_err(|_| "otadata not writable (#55 guard)")?;
     let mut ota = Ota::new(region, 2).map_err(|_| "otadata invalid")?;
     let state = ota.current_ota_state().map_err(|_| "otadata read failed")?;
     match state {

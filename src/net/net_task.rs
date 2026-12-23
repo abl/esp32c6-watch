@@ -1090,9 +1090,23 @@ fn set_sta_config(
     prefer_ch: Option<u8>,
     all_channels: bool,
 ) -> bool {
+    // esp-radio 1.0 `try_from` rejects SSID > 32 B or password > 64 B (#6146).
+    // 0.18 PANICKED on a > 32 B SSID (`Ssid::from` slice length mismatch) and
+    // already rejected a > 64 B password in `StationConfig::validate()`. Both
+    // branches are unreachable today (`SsidBuf`/`PassBuf` are heapless
+    // String<32>/<64>); if ever hit, fail the attempt like any other config
+    // error, never a panic.
+    // Wpa2Personal matches 0.18's StationConfig default auth method.
+    let (Ok(ssid_v), Ok(pass_v)) = (
+        esp_radio::wifi::Ssid::try_from(ssid),
+        esp_radio::wifi::Password::try_from(pass),
+    ) else {
+        println!("[WIFI] credentials rejected (SSID > 32 B or password > 64 B)");
+        return false;
+    };
     let mut cfg = StationConfig::default()
-        .with_ssid(esp_radio::wifi::Ssid::from(ssid))
-        .with_password(pass.into());
+        .with_ssid(ssid_v)
+        .with_authentication(esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal(pass_v));
     if all_channels {
         // Widest net: full scan, driver picks the strongest. No channel hint —
         // the two are contradictory (a hint narrows what an all-channel scan
@@ -1148,7 +1162,10 @@ async fn scan_channels(
     let mut best = [None; mesh_elect::N_CHANNELS];
     for _ in 0..ROAM_SCAN_PASSES {
         let cfg = esp_radio::wifi::scan::ScanConfig::default()
-            .with_ssid(esp_radio::wifi::Ssid::from(ssid));
+            .with_ssid(match esp_radio::wifi::Ssid::try_from(ssid) {
+                Ok(s) => s,
+                Err(_) => return best, // oversized SSID: nothing can match it
+            });
         match controller.scan_async(&cfg).await {
             Ok(aps) => {
                 for ap in aps.iter() {

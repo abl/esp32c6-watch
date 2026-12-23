@@ -343,13 +343,8 @@ impl NullInput {
     pub fn is_high(&self) -> bool {
         true
     }
-    pub fn wakeup_enable(
-        &mut self,
-        _enable: bool,
-        _event: esp_hal::gpio::WakeEvent,
-    ) -> Result<(), core::convert::Infallible> {
-        Ok(())
-    }
+    pub fn listen(&mut self, _event: esp_hal::gpio::Event) {}
+    pub fn unlisten(&mut self) {}
     /// Never resolves: no IRQ line exists to fall.
     pub async fn wait_for_falling_edge(&mut self) {
         core::future::pending::<()>().await

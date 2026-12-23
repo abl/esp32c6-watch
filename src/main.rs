@@ -48,14 +48,13 @@ include!("panic_reboot.rs");
 // module and no `rtc_cntl::sleep`. Gated by CAPABILITY, not chip, per the board
 // model — the board feature says what the hardware has, code asks the capability.
 #[cfg(feature = "has-audio-out")]
-use esp_hal::i2s::master::{Config as I2sConfig, DataFormat, I2s};
+use esp_hal::i2s::master::{DataFormat, I2s, TdmConfig};
 #[cfg(feature = "has-light-sleep")]
-use esp_hal::rtc_cntl::sleep::{GpioWakeupSource, TimerWakeupSource};
+use esp_hal::rtc_cntl::sleep::RtcSleepConfig;
 use esp_hal::{
     clock::CpuClock,
     delay::Delay,
-    dma::DmaDescriptor,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull, WakeEvent},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull, Event as GpioEvent},
     i2c::master::{Config as I2cConfig, I2c},
     rtc_cntl::{wakeup_cause, Rtc},
     spi::{
@@ -109,7 +108,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 /// controller/scan/burst/OTA — this one just pumps packets.
 #[embassy_executor::task]
 async fn net_stack_task(
-    mut runner: embassy_net::Runner<'static, esp_radio::wifi::Interface<'static>>,
+    mut runner: embassy_net::Runner<'static, esp_radio::wifi::Interface>,
 ) -> ! {
     runner.run().await
 }
@@ -241,7 +240,10 @@ fn us_pacific_offset_secs(days_since_epoch: i32) -> i64 {
 ///
 /// esp-hal 1.1.1 panics `attempt to divide by zero` at
 /// `rtc_cntl/sleep/esp32c6.rs:665` (`us_to_fastclk`) when entering light sleep
-/// on newer C6 silicon. Every `sleep_light()` re-runs an RC_FAST calibration
+/// on newer C6 silicon. (1.1 behavior; 1.2 calibrates RC_FAST once in
+/// `clock::init` and light sleep reuses the stored `RC_FAST_CAL_VAL`, so the
+/// probe below tests the 1.1 path and no longer proves 1.2 light sleep safe.)
+/// Every 1.1 `sleep_light()` re-ran an RC_FAST calibration
 /// (`RtcClock::calibrate(RcFastDivClk, 2048)`) on the TIMG0 one-shot counter.
 /// On rev >= v0.1 the calibration mux taps RC_FAST through the REF_TICK /32
 /// divider, which only ticks when `PCR.ctrl_tick_conf.{fosc_tick_num,
@@ -264,7 +266,7 @@ fn us_pacific_offset_secs(days_since_epoch: i32) -> i64 {
 ///   3. sanity-check LP_AON.STORE1 (RTC slow-clock period, Q19 µs-per-cycle —
 ///      the *other* sleep-math divisor; esp-hal's boot calibration writes it
 ///      but stores 0 on failure) and write a nominal RC_SLOW default if bad;
-///   4. dry-run the exact TIMG0 one-shot calibration esp-hal will run at sleep
+///   4. dry-run the exact TIMG0 one-shot calibration esp-hal 1.1 ran at sleep
 ///      entry; only a non-zero result enables light sleep (else the AOD path
 ///      stays on the select-tick loop, like debug-console builds).
 ///
@@ -315,8 +317,8 @@ fn rtc_sleep_cal_init(delay: &Delay) -> bool {
         println!("[RTC] slowclk cal present: {}", store1);
     }
 
-    // (4) Dry-run the RC_FAST_DIV one-shot calibration exactly as esp-hal's
-    // `measure_rtc_clock` does inside `sleep_light()`: TIMG0 rtccalicfg,
+    // (4) Dry-run the RC_FAST_DIV one-shot calibration exactly as esp-hal 1.1's
+    // `measure_rtc_clock` did inside `sleep_light()` (1.2 no longer does): TIMG0 rtccalicfg,
     // cali_clk_sel=1 (RC_FAST_DIV). 64 cycles ~= 117 µs of fosc/32 on
     // rev >= v0.1 (or ~4 µs of direct fosc on v0.0). The rtccalicfg2 hardware
     // timeout bounds the wait; a software spin cap backs it up.
@@ -926,6 +928,14 @@ fn update_power_stats(
 /// Master gate for AOD light sleep. **OFF**: `sleep_light` locks this hardware up
 /// (see the long note at the entry condition in the main loop). Flip to `true`
 /// only with a reproduction that survives a soak on a BLE-OFF watch.
+///
+/// esp-hal 1.2 (2026-12): light sleep changed underneath this gate —
+/// RC_FAST is calibrated once at boot (the #43 per-entry workaround no
+/// longer applies and `rtc_sleep_cal_init`'s probe tests the 1.1 path),
+/// `apply()` now powers down XTAL/RC_FAST/XTAL32K and drops the HP
+/// regulator to 0.6 V during light sleep, and `wakeup_cause()` reports
+/// the real source instead of 1.1's `Undefined`. Re-derive #43 and
+/// re-soak before flipping this.
 const AOD_LIGHT_SLEEP: bool = false;
 
 /// Main-pool free below which scene-vector growth must spill to the reclaimed pool
@@ -1097,8 +1107,12 @@ async fn main(_spawner: Spawner) -> ! {
     // successful link has never been evidence of a runnable image). 96 KB
     // moves the freed 64 KB into the stack region: 8,960 + 65,536 = ~74.5 KB,
     // in the band the C6 boots from. Still a placeholder; still measure.
+    //
+    // 96 -> 90 KB with the esp-hal 1.2 move: static RAM grew 5,472 B on this
+    // board (WiFi/BLE blobs, esp-hal, esp-rtos), which put the gap 336 B UNDER
+    // STACK_FLOOR — a boot-assert panic. 6 KB restores the pre-upgrade margin.
     #[cfg(all(not(feature = "board-waveshare-c6"), not(feature = "board-esp32s3-cyd")))]
-        esp_alloc::heap_allocator!(size: 96 * 1024);
+        esp_alloc::heap_allocator!(size: 90 * 1024);
     // ESP32-S3 CYD: internal SRAM CANNOT host the full ui/cyd scene + services
     // (hardware-proven, s3-cyd 2026-08-25: the scene exhausts a 96 KB internal
     // pool mid-render → `allocation of 96 bytes failed` → reboot loop → the
@@ -1150,9 +1164,9 @@ async fn main(_spawner: Spawner) -> ! {
 
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    let sw_interrupt =
-        esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
-    esp_rtos::start(timg0.timer0, sw_interrupt.software_interrupt0);
+    // esp-rtos 0.4: start takes the FROM_CPU_INTR0 singleton directly
+    // (SoftwareInterruptControl was removed in esp-hal 1.2).
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     // --- Stack-floor guardrail: regression tripwire for #59 ------------------
     // INVARIANT: on esp-hal the stack is the leftover gap under RAM top — it
@@ -1294,6 +1308,21 @@ async fn main(_spawner: Spawner) -> ! {
             .with_sio2(peripherals.GPIO3)
             .with_sio3(peripherals.GPIO4)
             .with_dma(peripherals.DMA_CH0);
+        #[cfg(feature = "board-waveshare-c6")]
+        // esp-hal 1.1.1 parity: 1.1.1 wrote SPI2.clk_gate.mst_clk_sel = 1
+        // ("1: PLL_CLK_80M, 0: XTAL") in init and on every half-duplex setup
+        // (1.1.1 spi/master/mod.rs:1621-1625, :2341-2345). 1.2.3 never sets it
+        // on the C6 (spi/clocks/v3_pcr.rs; only v3.rs touches it, for C2/C3/S3),
+        // so it would sit at its reset value 0. The bit may be inert on the C6,
+        // where PCR spi2_clkm_sel picks the clock, but if it is live the AMOLED
+        // would silently run at half speed. Nothing in 1.2.3 clears it, so one
+        // write suffices. Remove only after an on-watch frame-time comparison.
+        {
+            use esp_hal::peripherals::SPI2;
+            SPI2::regs()
+                .clk_gate()
+                .modify(|_, w| w.mst_clk_sel().set_bit());
+        }
         let cs = Output::new(peripherals.GPIO5, Level::High, OutputConfig::default());
         let reset = Output::new(peripherals.GPIO11, Level::High, OutputConfig::default());
         Co5300Display::new(QspiBus::new(spi, cs), reset)
@@ -1308,8 +1337,6 @@ async fn main(_spawner: Spawner) -> ! {
     let mut display = {
         use crate::drivers::ili9341::Ili9341Display;
         use crate::drivers::spi_bus::{SharedSpiBus, STAGE_BYTES};
-        use esp_hal::dma::{DmaRxBuf, DmaTxBuf};
-
         let dc = Output::new(peripherals.GPIO46, Level::High, OutputConfig::default());
         let lcd_cs = Output::new(peripherals.GPIO10, Level::High, OutputConfig::default());
         // #482: backlight is LEDC PWM now, not a >0-threshold GPIO. 24 kHz
@@ -1349,10 +1376,11 @@ async fn main(_spawner: Spawner) -> ! {
             LedcBacklight::new(ch)
         };
 
-        let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) =
-            esp_hal::dma_buffers!(64, STAGE_BYTES);
-        let dma_rx = DmaRxBuf::new(rx_descriptors, rx_buffer).expect("dma rx");
-        let dma_tx = DmaTxBuf::new(tx_descriptors, tx_buffer).expect("dma tx");
+        // 1.2: `dma_buffers!` yields plain slices, but `DmaRxBuf::new`/`DmaTxBuf::new`
+        // want `DmaAlignedMut`; the `dma_*_buffer!` macros build the aligned
+        // buffer and descriptors (and return `Result`), same sizes as before.
+        let dma_rx = esp_hal::dma_rx_buffer!(64).expect("dma rx");
+        let dma_tx = esp_hal::dma_tx_buffer!(STAGE_BYTES).expect("dma tx");
 
         let s3_spi_config = SpiConfig::default()
             .with_frequency(Rate::from_hz(board::SPI_DISPLAY_HZ))
@@ -1401,7 +1429,7 @@ async fn main(_spawner: Spawner) -> ! {
     // unused. See src/debug_console.rs for the sharing rationale.
     #[cfg(feature = "debug-console")]
     {
-        use esp_hal::usb_serial_jtag::UsbSerialJtag;
+        use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
         let usb = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
         _spawner.spawn(debug_console::debug_console_task(usb).expect("debug_console_task token"));
     }
@@ -1463,12 +1491,21 @@ async fn main(_spawner: Spawner) -> ! {
     // esp-hal RTC (rtc_cntl / LPWR peripheral) — drives HP-core light sleep for
     // AOD (#29). The wall clock stays on the external PCF85063 above, which is
     // unaffected by light sleep; this only powers the sleep/wake handshake.
-    let mut rtc_lp = Rtc::new(peripherals.LPWR);
+    // esp-hal 1.2 split the old `Rtc`: the RTC timer is `Rtc` (RTC_TIMER) and
+    // sleep entry is `LowPower` (LPWR).
+    // `_rtc_lp` only holds the RTC_TIMER peripheral, as the old binding did;
+    // nothing reads it (`rtc_sleep_cal_init` only touches PAC registers).
+    let _rtc_lp = Rtc::new(peripherals.RTC_TIMER);
+    #[cfg(feature = "has-light-sleep")]
+    let mut low_power = esp_hal::rtc_cntl::sleep::LowPower::new(peripherals.LPWR);
 
-    // #43: fix the RC_FAST calibration esp-hal runs at every sleep entry
+    // #43: fix the RC_FAST calibration esp-hal 1.1 ran at every sleep entry
     // (REF_TICK divider unprogrammed on C6 rev >= v0.1 -> cal returns 0 ->
     // divide-by-zero inside sleep_light), seed a sane STORE1 slowclk period if
     // the boot calibration failed, and probe whether light sleep is safe.
+    // Under esp-hal 1.2 the probe checks that 1.1 path, not the boot-time
+    // `RC_FAST_CAL_VAL` that 1.2 light sleep divides by, so `sleep_cal_ok ==
+    // true` no longer proves 1.2 light sleep is safe.
     // MUST run before the first `sleep_light` below.
     #[cfg(feature = "has-light-sleep")]
     let sleep_cal_ok = rtc_sleep_cal_init(&delay);
@@ -1500,9 +1537,9 @@ async fn main(_spawner: Spawner) -> ! {
     // 2. Init codec (codec init leaves DAC powered but no input yet)
     // 3. Immediately shut the codec down again
     // 4. Init I2S bus
-    // Playback (#23) then rides the always-running silent-clock TX ring:
+    // Playback (#23) then rides the always-running silent-clock TX:
     // play_pcm queues a clip -> service_amp unmutes codec + raises amp ->
-    // the clock task substitutes the samples into the ring -> feeder tail
+    // the clock task swaps in the playback stream and feeds it -> feeder tail
     // ends -> service_amp lowers amp + shuts the codec down again.
     println!("[AUDIO] Init codec...");
     let mut audio_codec = Es8311::new(RefCellDevice::new(&i2c_ref));
@@ -1540,7 +1577,7 @@ async fn main(_spawner: Spawner) -> ! {
         // signal_loopback is the RX-slaves-to-TX-clock trick — only meaningful
         // when the mic RX half is also built (full-duplex, has-audio-in). A
         // playback-only board (S3 phase 1) leaves it off: TX just drives the DAC.
-        let i2s_config = I2sConfig::default()
+        let i2s_config = TdmConfig::default()
             .with_sample_rate(Rate::from_hz(16000))
             .with_data_format(DataFormat::Data16Channel16)
             .with_signal_loopback(cfg!(feature = "has-audio-in"));
@@ -1569,19 +1606,18 @@ async fn main(_spawner: Spawner) -> ! {
             .with_mclk(p_mclk);
 
         // TX is the I2S MASTER: it drives the shared BCLK/WS + MCLK. A continuous
-        // SILENT circular TX (below) keeps them free-running — the playback seam
-        // AND, on a full-duplex board, the clock the mic ADC needs to shift data
-        // onto ASDOUT. A circular TX needs EXACTLY descriptor_count() descriptors.
-        const TX_RING_LEN: usize = audio_out::TX_RING_LEN; // 3072 bytes → 3 descriptors
-        const TX_CIRC_DESCS: usize =
-            esp_hal::dma::descriptor_count(TX_RING_LEN, esp_hal::dma::CHUNK_SIZE, true);
-        static I2S_TX_DESC: StaticCell<[DmaDescriptor; TX_CIRC_DESCS]> = StaticCell::new();
+        // SILENT TX (below) keeps them free-running — the playback seam AND, on a
+        // full-duplex board, the clock the mic ADC needs to shift data onto ASDOUT.
+        // esp-hal 1.2: channels are built without descriptors; buffers carry their
+        // own (DMA buffer macros, statically allocated, one call each). The 1.2
+        // idle-loop / playback-stream design is documented on
+        // `mic_capture::silent_clock_task`.
         let i2s_tx = i2s_periph
             .i2s_tx
             .with_bclk(p_bclk) // TX-master BCLK → codec
             .with_ws(p_ws) // TX-master WS/LRCK → codec
             .with_dout(p_dout) // DAC data → ES8311 DSDIN
-            .build(I2S_TX_DESC.init([DmaDescriptor::EMPTY; TX_CIRC_DESCS]));
+            .build();
 
         // === I2S RX for mic capture (#42 voice + #28 meter) — has-audio-in only ===
         // C6 only for now: the mic is the SEPARATE ES7210 ADC (SLAVE via
@@ -1589,33 +1625,24 @@ async fn main(_spawner: Spawner) -> ! {
         // own ASDOUT (GPIO6) — a different path, phase 2, so it stays cfg'd out
         // here. `i2s_periph.i2s_rx` is still available (partial move — tx took
         // i2s_tx). MCLK is peripheral-wide (with_mclk above). Stays Blocking:
-        // mic_capture_task drives it via read_dma_circular + poll.
+        // mic_capture_task drives the stream transfer by polling.
         //
-        // v0.6.0 glass crash (Load fault mtval=0x8 in DmaTransferRxCircular::available):
-        // a CIRCULAR RX chain must be sized EXACTLY to the ring. RxCircularState seeds its
-        // walk from chain.last() expecting last.next → first; a padded array leaves trailing
-        // EMPTY descriptors whose next=null, so the first available() poll derefs null.
-        // descriptor_count() gives the exact count (3 for the ring @ CHUNK_SIZE=4092).
+        // The 1.1 circular-RX descriptor sizing trap (v0.6.0 glass crash) went
+        // away with the circular API; the 1.2 stream ring is described on
+        // `mic_capture::mic_capture_task`.
         #[cfg(feature = "has-audio-in")]
         {
             #[cfg(not(feature = "board-esp32s3-cyd"))]
             let p_din = peripherals.GPIO21; // ES7210 ASDOUT → ESP DIN
             #[cfg(feature = "board-esp32s3-cyd")]
             let p_din = peripherals.GPIO6; // ES8311 ASDOUT → ESP DIN (phase 2)
-            const MIC_RX_DESCS: usize = esp_hal::dma::descriptor_count(
+            let i2s_rx = i2s_periph.i2s_rx.with_din(p_din).build();
+            // Mic capture ring: MIC_RING_LEN = 3072 B (≈ 48 ms) in 12 descriptors
+            // of STREAM_DESC_LEN (see its docs for why that fine).
+            let mic_ring = esp_hal::dma_rx_stream_buffer!(
                 mic_capture::MIC_RING_LEN,
-                esp_hal::dma::CHUNK_SIZE,
-                true, // circular
+                mic_capture::STREAM_DESC_LEN
             );
-            static I2S_RX_DESC: StaticCell<[DmaDescriptor; MIC_RX_DESCS]> = StaticCell::new();
-            let i2s_rx = i2s_periph
-                .i2s_rx
-                .with_din(p_din)
-                .build(I2S_RX_DESC.init([DmaDescriptor::EMPTY; MIC_RX_DESCS]));
-            // Mic PCM channel (capture task → consumers) + the DMA capture ring.
-            // MIC_RING_LEN is 3 × STEREO_CHUNK = 3072 B.
-            static MIC_RING: StaticCell<[u8; mic_capture::MIC_RING_LEN]> = StaticCell::new();
-            let mic_ring = MIC_RING.init([0u8; mic_capture::MIC_RING_LEN]);
             _spawner.spawn(
                 mic_capture::mic_capture_task(i2s_rx, mic_ring, MIC_CH.sender())
                     .expect("mic_capture_task token"),
@@ -1624,19 +1651,26 @@ async fn main(_spawner: Spawner) -> ! {
         }
 
         // === Continuous TX — the clock generator + playback ring ===
-        // We stream this ring forever so BCLK/WS keep toggling (playback seam +,
-        // on a full-duplex board, the clock the mic ADC needs). The ring is ZEROS
-        // except while a queued SFX clip plays (#23): the clock task substitutes
-        // clip samples via DmaTransferTxCircular::push, and the feeder's tail
-        // scrubs the ring back to all-silence before the amp drops — idle is the
-        // proven silent-clock behavior (amp released, data all-zero; no blasting).
-        static TX_RING: StaticCell<[u8; TX_RING_LEN]> = StaticCell::new();
-        let tx_ring: &'static [u8] = TX_RING.init([0u8; TX_RING_LEN]);
+        // BCLK/WS must keep toggling forever (playback seam + the mic ADC's
+        // clock). Idle: IDLE_LOOP_LEN (256 B) of silence that the DMA loops in
+        // hardware (the 1.1 circular-ring behavior, zero CPU). A 1.2 stream
+        // buffer would STOP when not fed and take BCLK — and the mic, which is
+        // clocked by it — down with it. A clip swaps in the playback stream
+        // ring; the clock task feeds it (via the stream transfer's `push`) and
+        // the feeder's tail scrubs it back to all-silence before the amp drops —
+        // idle is the proven silent-clock behavior (amp released, data all-zero;
+        // no blasting).
+        let idle_loop = esp_hal::dma_loop_buffer!(mic_capture::IDLE_LOOP_LEN);
+        // Playback ring: TX_RING_LEN = 3072 B (≈ 48 ms) in 12 descriptors, fed by
+        // the PlaybackFeeder only during a clip session.
+        let play_ring = esp_hal::dma_tx_stream_buffer!(
+            audio_out::TX_RING_LEN,
+            mic_capture::STREAM_DESC_LEN
+        );
         // Clock + playback task; re-arms on CLOCK_REARM (AOD light sleep
-        // clock-gates I2S) and per playback session (esp-hal's circular push-state
-        // goes Late after any idle lap, so each session opens on a fresh transfer).
+        // clock-gates I2S) and swaps idle loop ↔ playback stream per clip.
         _spawner.spawn(
-            mic_capture::silent_clock_task(i2s_tx, tx_ring)
+            mic_capture::silent_clock_task(i2s_tx, idle_loop, play_ring)
                 .expect("silent_clock_task token"),
         );
         println!("[AUDIO] I2S TX clock+playback task spawned (re-arms after sleep)");
@@ -1909,7 +1943,8 @@ async fn main(_spawner: Spawner) -> ! {
                 }
                 match pt.find_partition(PartitionType::Data(DataPartitionSubType::Ota)) {
                     Ok(Some(od)) => {
-                        let region = od.as_embedded_storage(&mut flash);
+                        // Read-only: this region is over the raw, UNGUARDED handle (the guard is built below). Never call set_* here.
+                        let region = od.as_flash_region(&mut flash);
                         match esp_bootloader_esp_idf::ota::Ota::new(region, 2) {
                             Ok(mut ota) => println!(
                                 "[OTA] otadata requests {:?}, state {:?}",
@@ -1959,7 +1994,11 @@ async fn main(_spawner: Spawner) -> ! {
     // garbage the stale pointer landed on).
     let wifi_config = esp_radio::wifi::ControllerConfig::default()
         .with_ampdu_rx_enable(false)
-        .with_rx_ba_win(0);
+        .with_rx_ba_win(0)
+        // esp-radio 1.0 changed this default from `false` to the IDF config
+        // value (#6144). Pin the 0.18 behavior: no behavior change in the
+        // platform move (spec §4).
+        .with_sta_disconnected_pm(false);
     // Bracketed for #75: source accounts for only ~16 KB of what WiFi actually
     // takes (`static_rx_buf_num` = 10 x ~1.6 KB, esp-radio wifi/mod.rs:2060-2068
     // "not freed until esp_wifi_deinit"). The remainder — supplicant,
@@ -1967,8 +2006,25 @@ async fn main(_spawner: Spawner) -> ! {
     // visible here because the blob's `malloc` funnels through the same hooked
     // `HEAP.alloc_caps` (esp-alloc malloc.rs:11,18).
     let mark_wifi = heap_mark();
-    let (wifi_controller, wifi_interfaces) =
-        esp_radio::wifi::new(peripherals.WIFI, wifi_config).expect("WiFi init failed");
+    // esp-radio 1.0: the controller no longer returns `Interfaces`. The
+    // station interface is a lifetime-free singleton; ESP-NOW comes from the
+    // controller and no longer borrows it (#6281), so it can be taken before
+    // the controller moves into net_task.
+    let wifi_station = esp_radio::wifi::Interface::station();
+    let mut wifi_controller = esp_radio::wifi::WifiController::new(peripherals.WIFI, wifi_config)
+        .expect("WiFi init failed");
+    // esp-radio 1.0 ends `new()` with esp_wifi_set_max_tx_power(20), and the
+    // unit is 0.25 dBm: a 5 dBm cap on all WiFi AND ESP-NOW transmit. 0.18
+    // never set it, so the PHY-init ceiling (20 dBm) applied. 80 restores that.
+    // The watch cannot see a regression here in its own logs: only what OTHERS
+    // hear gets weaker (AP uplink, mesh range, peers' Hunt/proximity readings).
+    if let Err(e) = wifi_controller.set_max_tx_power(80) {
+        println!("[WIFI] set_max_tx_power failed: {e:?} - TX stays at 5 dBm");
+    }
+    // Taken here so ESP-NOW init happens inside the wifi::new heap bracket
+    // (and before the post-wifi log), as in 0.18 where esp_now_init ran
+    // inside `wifi::new`.
+    let mut esp_now = wifi_controller.esp_now();
     log_heap("post-wifi"); // confirms the RX-pool carve isn't starving a region
     heap_span("wifi::new", &mark_wifi);
     // BLE was a measurement BLIND SPOT until now: `log_heap("post-wifi")` fires
@@ -2066,7 +2122,7 @@ async fn main(_spawner: Spawner) -> ! {
     // hand it at spawn (and any later NetCmd::SetCreds).
 
     // ESP-NOW rides the same radio; usable whenever WiFi is started.
-    let mut esp_now = wifi_interfaces.esp_now;
+    // ESP-NOW handle: created right after the controller (see above) — same init order as esp-radio 0.18.
 
     let net_config = embassy_net::Config::dhcpv4(Default::default());
     // 5 sockets: DHCP + the always-on DNS socket + one transient TCP/UDP
@@ -2079,7 +2135,7 @@ async fn main(_spawner: Spawner) -> ! {
     // is correctness, not comfort (~200B of .bss).
     static RESOURCES: StaticCell<embassy_net::StackResources<5>> = StaticCell::new();
     let (stack, runner) = embassy_net::new(
-        wifi_interfaces.station,
+        wifi_station,
         net_config,
         RESOURCES.init(embassy_net::StackResources::new()),
         12345u64,
@@ -2836,9 +2892,11 @@ async fn main(_spawner: Spawner) -> ! {
         // console-aware select4 below) so unattended UI tests can drive the watch —
         // injected commands can't wake the HP core out of `sleep_light`.
         // `sleep_cal_ok` (#43): if the boot-time RC_FAST calibration probe timed
-        // out, esp-hal's own sleep-entry calibration would too and `sleep_light`
-        // would panic with a divide-by-zero (esp32c6.rs:665) — skip light sleep
-        // on such units the same way (logged once at boot).
+        // out, esp-hal 1.1's own sleep-entry calibration would too and
+        // `sleep_light` would panic with a divide-by-zero (esp32c6.rs:665) —
+        // skip light sleep on such units the same way (logged once at boot).
+        // (Under 1.2 this flag no longer proves light sleep safe; see the
+        // note at `AOD_LIGHT_SLEEP`.)
         // `!ble_on` (v0.8.7 hotfix): entering `sleep_light` with the BLE
         // controller active LOCKS UP the chip (frozen screen, dead USB —
         // observed on both watches the day BLE-on could first survive to an
@@ -2903,21 +2961,18 @@ async fn main(_spawner: Spawner) -> ! {
             // Flipping it back to true should be paired with fixing whatever makes
             // the wake latency user-visible, not just re-enabling it.
             //
-            // (The "executor paused -> mesh quiesces" claim further down is wrong
-            // regardless: pausing the Embassy executor does not park the radio
-            // blob's esp-rtos tasks. Worth correcting separately.)
+            // (An earlier "executor paused -> mesh quiesces" claim below was
+            // wrong — pausing the Embassy executor does not park the radio
+            // blob's esp-rtos tasks — and was removed in the esp-hal 1.2 port.)
             && AOD_LIGHT_SLEEP
         {
             // AOD light sleep (#29, now default — tap-wake confirmed on glass)
             // + WRIST-RAISE wake (polling): park the HP core in light sleep
             // instead of WFI-idling. Wake on a short poll timer OR touch (GPIO15)
-            // OR boot button (GPIO9), both active-low. GPIO wake needs BOTH the
-            // pin armed (`wakeup_enable`) AND the GpioWakeupSource trigger in the
-            // wake set — the timer-only source would never wake on the pins. The
-            // clock is the external PCF85063 (sleep-safe); embassy-time (TIMG0)
-            // pauses, so it lags real time by the sleep span — fine, AOD repaints
-            // from the RTC minute. `sleep_light` blocks (executor paused → mesh
-            // quiesces).
+            // OR boot button (GPIO9), both active-low. GPIO wake: in esp-hal 1.2 a
+            // pin that `listen`s is a wake source. The clock is the external
+            // PCF85063 (sleep-safe); embassy-time (TIMG0) pauses, so it lags real
+            // time by the sleep span — fine, AOD repaints from the RTC minute. `sleep_light` blocks.
             //
             // WRIST-RAISE / BATTERY TRADEOFF: the QMI8658 INT is NOT wired to a
             // wake-capable GPIO on this board (vendor BSP BSP_CAPS_IMU=0, no INT
@@ -2935,27 +2990,36 @@ async fn main(_spawner: Spawner) -> ! {
             let t0 = Instant::now();
             #[cfg(feature = "has-light-sleep")]
             let cause = {
-                let timer_wake =
-                    TimerWakeupSource::new(core::time::Duration::from_millis(AOD_POLL_MS));
-                let gpio_wake = GpioWakeupSource::new();
-                let _ = touch_int.wakeup_enable(true, WakeEvent::LowLevel);
-                let _ = boot_button.wakeup_enable(true, WakeEvent::LowLevel);
-                // #43: re-assert the REF_TICK divider feeding the RC_FAST
-                // calibration that `sleep_light` runs internally — cheap (one MMIO
-                // write per AOD poll), and shields against anything since boot
-                // (radio glue, a future esp-hal) having cleared the bits, which
-                // would bring back the divide-by-zero.
+                // esp-hal 1.2 wake model: a listening pin IS a wake source, and
+                // the timer is an absolute deadline on the LowPower handle.
+                // LowLevel keeps the old WakeEvent::LowLevel trigger. 1.2's `listen`
+                // also enables the CPU interrupt; the default GPIO handler disarms
+                // it once on wake without clearing the wake condition.
+                touch_int.listen(GpioEvent::LowLevel);
+                boot_button.listen(GpioEvent::LowLevel);
+                low_power.set_wakeup_deadline(
+                    esp_hal::time::Instant::now()
+                        + esp_hal::time::Duration::from_millis(AOD_POLL_MS),
+                );
+                // #43 (esp-hal 1.1 history): the REF_TICK divider fed the RC_FAST
+                // calibration 1.1 ran at every sleep entry. esp-hal 1.2 calibrates
+                // RC_FAST once at boot (clock::init) and light sleep reuses that
+                // value, so this write no longer reaches the sleep path. Kept to
+                // leave the register as 1.1 left it; re-derive #43 before
+                // AOD_LIGHT_SLEEP is enabled (see the note at that const).
                 esp_hal::peripherals::PCR::regs()
                     .ctrl_tick_conf()
                     .modify(|_, w| unsafe {
                         w.fosc_tick_num().bits(255);
                         w.tick_enable().set_bit()
                     });
-                rtc_lp.sleep_light(&[&timer_wake, &gpio_wake]);
+                low_power.sleep_light(RtcSleepConfig::default());
                 let cause = wakeup_cause();
-                // Disarm so normal falling-edge IRQ handling resumes.
-                let _ = touch_int.wakeup_enable(false, WakeEvent::LowLevel);
-                let _ = boot_button.wakeup_enable(false, WakeEvent::LowLevel);
+                // Disarm: the deadline is standing until cleared, and a pin
+                // stays a wake source while it listens.
+                low_power.clear_wakeup_deadline();
+                touch_int.unlisten();
+                boot_button.unlisten();
                 cause
             };
             // No light sleep on this board: the AOD poll keeps its exact cadence

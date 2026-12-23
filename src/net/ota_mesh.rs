@@ -79,7 +79,7 @@ impl MeshImageSink {
     pub fn open(flash: &'static crate::FlashMutex) -> Option<Self> {
         let mut pt_mem = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
         let mut f = flash.try_lock().ok()?;
-        let pt = partitions::read_partition_table(&mut *f, &mut pt_mem).ok()?;
+        let pt = f.read_partition_table(&mut pt_mem).ok()?;
         let booted = pt.booted_partition().ok()??;
         let current = match booted.partition_type() {
             PartitionType::App(sub) => sub,
@@ -193,7 +193,7 @@ impl ImageSink for MeshImageSink {
         let Ok(mut f) = self.flash.try_lock() else {
             return false;
         };
-        let Ok(pt) = partitions::read_partition_table(&mut *f, &mut pt_mem) else {
+        let Ok(pt) = f.read_partition_table(&mut pt_mem) else {
             return false;
         };
         let Ok(Some(otadata)) =
@@ -201,7 +201,9 @@ impl ImageSink for MeshImageSink {
         else {
             return false;
         };
-        let region = otadata.as_embedded_storage(&mut *f);
+        let Ok(region) = f.region(otadata) else {
+            return false;
+        };
         let Ok(mut ota) = Ota::new(region, 2) else {
             return false;
         };

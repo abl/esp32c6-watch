@@ -104,14 +104,15 @@ pub async fn ble_host_task(controller: WatchController) {
     // Deterministic static-random address from the efuse MAC (#47) — stable
     // across reboots/OTAs so the Bermuda registration holds.
     let address = stable_address();
-    let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
+    // trouble-host 0.7: HostResources is generic over the controller too, and
+    // build() returns a Stack that hands out the runner and the peripheral.
+    let mut resources: HostResources<_, DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
         HostResources::new();
-    let stack = trouble_host::new(controller, &mut resources).set_random_address(address);
-    let Host {
-        mut peripheral,
-        mut runner,
-        ..
-    } = stack.build();
+    let stack = trouble_host::new(controller, &mut resources)
+        .set_random_address(address)
+        .build();
+    let mut runner = stack.runner();
+    let mut peripheral = stack.peripheral();
 
     let server = match Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: device_name(),
@@ -173,7 +174,7 @@ async fn advertise<'values, 'server, C: Controller>(
     let len = AdStructure::encode_slice(
         &[
             AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
-            AdStructure::ServiceUuids16(&[[0x0f, 0x18]]), // Battery Service
+            AdStructure::IncompleteServiceUuids16(&[[0x0f, 0x18]]), // Battery Service
             AdStructure::CompleteLocalName(device_name().as_bytes()),
         ],
         &mut adv_data[..],
@@ -223,7 +224,8 @@ async fn notify_battery<P: PacketPool>(server: &Server<'_>, conn: &GattConnectio
         let pct = BATTERY_PERCENT.load(Ordering::Relaxed);
         if pct != last {
             last = pct;
-            if level.notify(conn, &pct).await.is_err() {
+            // true = store in the table first, which 0.6's notify always did.
+            if level.notify(conn, &pct, true).await.is_err() {
                 println!("[BLE] notify failed (connection closed?)");
                 break;
             }
