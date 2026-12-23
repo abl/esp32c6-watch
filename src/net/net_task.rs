@@ -147,7 +147,7 @@ pub enum Hold {
     /// OTA job; listed here so the mask reads whole in logs.
     Ota,
     /// PHY-only: start the STA radio for ESP-NOW (mesh) without associating.
-    /// Never dropped in practice — esp-radio 0.18 has no controller stop,
+    /// Never dropped in practice — esp-radio has no public controller stop,
     /// and mesh-off is a tick-level pause, not a teardown.
     Phy,
     /// The Story screen (#story): chapter fetches and PCM streaming need the
@@ -1129,8 +1129,8 @@ fn set_sta_config(
 
 /// (Re)apply the station config for PHY start / creds change — SSID-only, no
 /// pin (starting the PHY or swapping creds doesn't need a target; the pin is
-/// chosen per-attempt in `attempt_connect`). This is what starts the PHY in
-/// esp-radio 0.18.
+/// chosen per-attempt in `attempt_connect`). This is what puts the station on the
+/// air: `WifiController::new` starts the driver with a default config.
 fn apply_station_config(controller: &mut WifiController<'static>, st: &mut St) -> bool {
     let ok = set_sta_config(controller, st.ssid.as_str(), st.pass.as_str(), None, false);
     if ok {
@@ -1525,11 +1525,11 @@ async fn run_scan(controller: &mut WifiController<'static>, st: &mut St) {
     let mut rows: heapless::Vec<ScanRow, SCAN_ROWS_CAP> = heapless::Vec::new();
     st.scan_seq = st.scan_seq.wrapping_add(1);
     post_scan_rows(&rows, st.scan_seq, true);
-    // #56: esp-radio 0.18's default active dwell is 10-20ms/channel — shorter
+    // #56: esp-radio's default active dwell is 10-20ms/channel — shorter
     // than a ~100ms beacon interval, so a single sweep routinely MISSES a
     // present AP (mythic-throne dropped "roam" from most single-pass snapshots
-    // while it was demonstrably reachable). scan_type is pub(crate) with no
-    // builder, so we can't lengthen the dwell directly; instead sweep each
+    // while it was demonstrably reachable). scan_type had no public
+    // builder when this was written (0.18), so we couldn't lengthen the dwell directly; instead sweep each
     // channel SCAN_PASSES times and merge (strongest RSSI wins) — effectively
     // multiplying beacon-catch odds. 2 passes ≈ doubles per-AP visibility for
     // a ~2x sweep-time cost (still a few seconds, off the hot path).

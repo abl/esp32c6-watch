@@ -1,8 +1,8 @@
 //! BLE GATT server via trouble-host.
 //!
 //! Replaces the old raw-HCI advertising/scanning code. esp-radio's
-//! `BleConnector` implements bt-hci 0.8's `Transport`, which trouble-host
-//! 0.6 wraps with `ExternalController` to run a full host stack.
+//! `BleConnector` implements bt-hci 0.9's `Transport`, which trouble-host
+//! 0.7 wraps with `ExternalController` to run a full host stack.
 //!
 //! The server exposes the standard Battery Service (0x180F) with a
 //! Battery Level characteristic (0x2A19, read + notify). The level is

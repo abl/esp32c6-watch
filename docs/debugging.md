@@ -103,7 +103,7 @@ tools/watch_soak.py /dev/ttyACM3 20 12            # the probe directly: port, tr
 Resets the watch N times and classifies every boot (WiFi panic / brick / download mode /
 alive), reporting a crash rate and time-to-crash. Born fighting #61, where the crash rate
 *was* the acceptance gate — a stability fix has to move it to 0 %. Needs `pyserial`.
-`watchctl soak` resolves the watch by sigil and wraps the probe (defaults `-n 6`, `-s 12`);
+`watchctl soak` resolves the watch by sigil and wraps the probe (defaults `-n 6`, `-s 50`);
 call `watch_soak.py` directly only when you need to name a raw port.
 
 ### Drive the UI by hand

@@ -268,7 +268,7 @@ fn git_stdin(args: &[&str], input: &str) -> Option<String> {
 /// **4 MiB** to the **6 MiB** `partitions.csv` already reserves per OTA slot.
 ///
 /// ```text
-/// esp-hal-1.1.1/ld/esp32c6/memory.x
+/// esp-hal-1.2.3/ld/esp32c6/memory.x
 ///     ROM : ORIGIN = 0x42000000 + 0x20, LENGTH = 0x400000 - 0x20   <- 4 MiB
 /// partitions.csv:  ota_0 / ota_1 = 0x600000                        <- 6 MiB each
 /// C6 flash-cache MMU window: [0x42000000, 0x42800000)              <- 8 MiB

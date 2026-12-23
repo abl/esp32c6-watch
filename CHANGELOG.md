@@ -6,8 +6,23 @@ follows [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 ## [Unreleased]
 
-*Tooling and docs, plus one firmware change (#108, the roamer guard below); fold into the next
-release heading.*
+*Tooling and docs, plus two firmware changes (the esp-hal 1.2 platform move and #108, the roamer
+guard, both below); fold into the next release heading.*
+
+- **Platform: esp-hal 1.2.3 / esp-radio 1.0.0-beta.1 / esp-rtos 0.4 / trouble-host 0.7.** Meant to be
+  behavior-neutral; it unlocks hardware-accelerated TLS (mbedtls-rs 0.4) for on-watch HTTPS.
+  Host-tested and build-gated; **not yet run on a watch**.
+  - **ESP-NOW RSSI is now real.** esp-radio 0.18 read it unsigned and every frame came out as +127:
+    the roster said "127 dBm", Hunt always said FOUND, and Familiar takeovers ignored distance.
+    In a mixed fleet, un-upgraded watches win Familiar takeovers until all are upgraded.
+  - **WiFi/ESP-NOW transmit power is set to 20 dBm explicitly.** esp-radio 1.0 caps it at 5 dBm.
+  - **Mic and speaker DMA reworked.** 1.2's stream buffers stop when unfed, which would stop the mic's
+    clock, so idle is a hardware-looped silence buffer. Mic capture avoids an esp-hal bug that repeats
+    and drops audio (esp-hal #6590).
+  - **OTA writes use whole-partition grants** checked by `flash-guard::check_partition` (#55).
+  - **CYD-C5 main heap 96 -> 90 KB** to keep its stack above the floor. The S3 board is type-checked only.
+- **Tools run on macOS.** `preflight.sh` no longer passes with 0 host tests, and the soak fails any boot
+  that reboots by itself or never reaches WiFi + NTP. Exit codes: 0 clean, 1 failure, 2 inconclusive.
 
 - **The roamer leaves an AP that gives no lease or reaches nothing (#108, follow-up to #89).**
   Associated with no DHCP lease for 20 s is now a failed attempt (backoff, and that BSSID is

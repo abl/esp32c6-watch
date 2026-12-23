@@ -5,7 +5,7 @@
 # piecemeal dependabot bump.
 #
 # ┌─ CRITICAL: the esp-* matched set is IGNORED here ON PURPOSE ────────────────┐
-# │ esp-hal (~1.1.0) / esp-radio (0.18) / esp-rtos (0.3) / esp-alloc /           │
+# │ esp-hal (~1.2) / esp-radio (1.0.0-beta.1) / esp-rtos (0.4) / esp-alloc /     │
 # │ esp-println / esp-backtrace  — plus smoltcp (esp-radio links it) and the     │
 # │ embassy-* + slint + trouble-host/bt-hci crates coupled to them — are an      │
 # │ INTENTIONALLY version-matched set. esp-radio/esp-rtos call esp-hal INTERNAL  │
@@ -51,7 +51,7 @@ updates:
       - dependency-name: "slint"
       - dependency-name: "slint-build"
       # BLE stack — trouble-host/bt-hci are pinned to esp-radio's Transport impl
-      # + the embassy-sync 0.7 line; bump with the esp-* set.
+      # + the embassy-sync 0.8 line; bump with the esp-* set.
       - dependency-name: "trouble-host"
       - dependency-name: "bt-hci"
 

@@ -184,7 +184,7 @@ pub const ESP_IMAGE_CHIP_ID: u16 = 0x0009;
 //   1. MAPPING: the linked image carries esp_hal::psram::octal_spi_impl
 //      (nm-confirmed); `soc_has_psram` auto-enables for the S3, no feature.
 //   2. ATOMICS (board_es3c28p.rs L3 — radio heaps must never be PSRAM):
-//      esp-radio 0.18's malloc_internal + InternalMemory route to
+//      esp-radio's malloc_internal + InternalMemory route to
 //      esp_alloc::InternalMemory, which requests the Internal capability, so
 //      esp-alloc's alloc_caps(Internal) skips the External PSRAM region and
 //      every radio buffer stays in SRAM regardless of registration order.

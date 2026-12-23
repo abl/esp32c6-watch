@@ -181,9 +181,9 @@ pub const TICK_MS: u64 = 2000;
 /// it — these are broadcast beacons, and a dropped one is corrected by the next.
 /// ## ⚠️ The returned status LIES after any timeout — by upstream design
 ///
-/// (Characterized by the smol session from esp-radio 0.18 source, verified here:
-/// `esp_now/mod.rs:55-57` are GLOBAL statics, the callback stores into them at
-/// `:842`, and every `SendFuture::poll` reads them.) When our timer arm wins,
+/// (Characterized by the smol session from esp-radio 0.18 source; still true in
+/// 1.0.0-beta.1: `esp_now/mod.rs:58-60` are GLOBAL statics, the callback stores
+/// into them at `:923-925`, and every `SendFuture::poll` reads them.) When our timer arm wins,
 /// `select` drops the send future — safe, it has no `Drop` impl, which is why
 /// this fix escapes the unbounded spin — but the radio still completes the send
 /// later, and that LATE callback writes the global state that the NEXT send's
@@ -201,8 +201,9 @@ pub const TICK_MS: u64 = 2000;
 ///
 /// **The "esp-radio Drops are landmines" family** (fleet-recorded 2026-08-25,
 /// found on the S3 spike): `SendFuture` has NO Drop impl (that's the bug
-/// above), while `WifiController`'s Drop DEINITS THE WHOLE DRIVER — opposite
-/// hazards from the same crate. This firmware holds its controller for the
+/// above), while dropping the last WiFi handle DEINITS THE WHOLE DRIVER — opposite
+/// hazards from the same crate. (0.18: `WifiController`'s own Drop. 1.0: a
+/// refcount shared by the controller and `EspNow`, so both must be gone.) This firmware holds its controller for the
 /// process lifetime (`net_task` owns it across every raise/idle cycle), so we
 /// are safe today — but a refactor toward scoped/temporary controllers would
 /// tear down WiFi on scope exit with no compiler complaint. Check the Drop

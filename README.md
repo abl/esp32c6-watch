@@ -144,7 +144,7 @@ docs/             debugging.md (agent field guide), deploy notes,
                   vendor-firmware analysis, design specs + plans
 ```
 
-Core stack: `esp-hal` ~1.1 · `esp-rtos` 0.3 · `esp-radio` 0.18 (wifi/ble/coex/esp-now) · Embassy (executor/net/time/sync) · `slint` 1.17 · `trouble-host` 0.6 · `embedded-graphics` 0.8 · `heapless` 0.9.
+Core stack: `esp-hal` ~1.2 · `esp-rtos` 0.4 · `esp-radio` 1.0.0-beta.1 (wifi/ble/coex/esp-now) · Embassy (executor/net/time/sync) · `slint` 1.17 · `trouble-host` 0.7 · `embedded-graphics` 0.8 · `heapless` 0.9.
 
 ## Status & roadmap
 

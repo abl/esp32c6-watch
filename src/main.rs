@@ -503,7 +503,7 @@ const RGN_RECL: usize = 1;
 ///
 /// Region ORDER is load-bearing, not incidental: esp-alloc walks its regions in
 /// registration order and takes the first that satisfies the layout
-/// (`esp-alloc-0.10.0/src/lib.rs:428` add_region, `:538-552` alloc_caps), and
+/// (`esp-alloc-0.11.0/src/lib.rs:428` add_region, `:528` alloc_caps), and
 /// both pools register as `Internal`. So main is not "the heap" and reclaimed is
 /// not "a second heap" — **everything lands in main until main cannot hold it,
 /// and reclaimed is pure spillover.** A near-zero `main_free` alongside a full
@@ -1124,7 +1124,7 @@ async fn main(_spawner: Spawner) -> ! {
     // every other capability-less allocation, so these internal pools are the
     // radio's reserve. PSRAM is a REQUIREMENT here, not an optimization.
     // GROWN from the 64 KB C5-placeholder (s3-cyd second-first-light 2026-08-26):
-    // esp-radio 0.18's scan mallocs AP records from Internal-capable memory
+    // esp-radio's scan mallocs AP records from Internal-capable memory
     // ONLY, and in a dense RF environment (many APs x 13 ch x 2 passes) a 64 KB
     // internal pool ran dry mid-scan -> esp_wifi_scan_get_ap_record NO_MEM ->
     // the driver's own uncatchable unwrap (fmt.rs:240) -> rst 0x3 crash-loop.
@@ -1144,7 +1144,7 @@ async fn main(_spawner: Spawner) -> ! {
     // ZERO effect on the stack.
     //
     // #75 (lucid): was 56KB while the region is **exactly 64KB**, so 8,192 B of
-    // usable SRAM was being left on the floor. esp-hal-1.1.1/ld/esp32c6/memory.x:
+    // usable SRAM was being left on the floor. esp-hal's ld/esp32c6/memory.x (same in 1.1.1 and 1.2.3):
     //   dram2_seg: ORIGIN = 0x40800000 + 0x6E610 = 0x4086E610
     //              len    = 0x4087E610 - 0x4086E610 = 0x10000 = 65,536 B
     // and `.dram2_uninit` has no other occupant in the whole crate graph (only
@@ -1962,8 +1962,8 @@ async fn main(_spawner: Spawner) -> ! {
     }
 
     // === Radio: WiFi STA + BLE, both OFF at boot (see the S3 power notes) ===
-    // In esp-radio 0.18 `set_config` is what starts the controller, so we
-    // build the station config here but only apply it on the first toggle.
+    // `WifiController::new` starts the driver with a default config; net_task
+    // applies the real station config on the first toggle.
     log_heap("pre-wifi"); // per-region heap right before the WiFi stack inits
     // #61 WiFi-blob null-deref in `ppRxFragmentProc` (Load access fault,
     // mtval=4). That blob routine is RX aggregation/fragment reassembly, hit
@@ -4241,6 +4241,9 @@ async fn main(_spawner: Spawner) -> ! {
                         world_snake.handle_rx(rx.data());
                     }
                     // Per-frame receive RSSI (dBm) — Marauder's Watch EWMA.
+                    // Already signed since esp-radio 1.0 (#5687); the clamp only
+                    // guards the i8 cast. 0.18 zero-extended it (-50 dBm = 206),
+                    // so this clamp pinned every frame at +127.
                     let rssi =
                         rx.info.rx_control.rssi.clamp(i8::MIN as i32, i8::MAX as i32) as i8;
                     // #86 mesh-OTA: OTAM/OTAD frames drive the leaf session;

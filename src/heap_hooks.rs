@@ -25,7 +25,7 @@
 //! *honest*. Neither tells you **who took the bytes** — and two questions on
 //! #75 could not be closed from source alone:
 //!
-//! 1. **The ~44 KB blob split.** `esp_radio::wifi::new()` consumes far more
+//! 1. **The ~44 KB blob split.** `WifiController::new()` consumes far more
 //!    than the ~16 KB of static RX buffers that esp-radio documents
 //!    (`static_rx_buf_num` = 10 x ~1.6 KB). The rest is inside the closed WiFi
 //!    blob — supplicant, net80211/pp control blocks, PHY — and is not
@@ -40,9 +40,9 @@
 //! Both are answerable because **every** allocation on this target funnels
 //! through the two hooked functions, including the blob's: `malloc_with_caps`
 //! -> `HEAP.alloc_caps` and `free` -> `HEAP.dealloc`
-//! (`esp-alloc-0.10.0/src/malloc.rs:11,18,33,42`), which are exactly where
+//! (`esp-alloc-0.11.0/src/malloc.rs`), which are exactly where
 //! esp-alloc fires `_esp_alloc_alloc` / `_esp_alloc_dealloc`
-//! (`lib.rs:649,658,667,670`). C-side and Rust-side allocations are both
+//! (`lib.rs:646-667`). C-side and Rust-side allocations are both
 //! visible.
 //!
 //! # The hard constraint: this code runs inside the allocator
@@ -173,7 +173,7 @@ pub fn snapshot() -> Snapshot {
 ///
 /// This is the readout that answers both open questions:
 ///
-/// * Bracket `esp_radio::wifi::new()` and `BleConnector::new()` -> `net` is the
+/// * Bracket `WifiController::new()` and `BleConnector::new()` -> `net` is the
 ///   real per-stack permanent cost, and the bucket histogram shows the shape of
 ///   the blob's allocations (a handful of ~1.6 KB RX buffers vs. a long tail of
 ///   small control blocks).
@@ -207,7 +207,7 @@ pub fn report(tag: &str, since: &Snapshot) {
 // === the hooks themselves =================================================
 //
 // esp-alloc declares these as `unsafe extern "Rust"` when its `alloc-hooks`
-// feature is on (`esp-alloc-0.10.0/src/lib.rs:172-176`); enabling the feature
+// feature is on (`esp-alloc-0.11.0/src/lib.rs:174-175`); enabling the feature
 // without defining both symbols is a link error, which is why the two live
 // here and not behind any further conditional.
 //
