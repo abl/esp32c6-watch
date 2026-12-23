@@ -11,7 +11,8 @@ guard, both below); fold into the next release heading.*
 
 - **Platform: esp-hal 1.2.3 / esp-radio 1.0.0-beta.1 / esp-rtos 0.4 / trouble-host 0.7.** Meant to be
   behavior-neutral; it unlocks hardware-accelerated TLS (mbedtls-rs 0.4) for on-watch HTTPS.
-  Host-tested and build-gated; **not yet run on a watch**.
+  Verified on one C6 watch: 20/20 boots over 50 s each with no crash,
+  all reaching WiFi + NTP. Mesh between watches, OTA, BLE, and voice were not tested.
   - **ESP-NOW RSSI is now real.** esp-radio 0.18 read it unsigned and every frame came out as +127:
     the roster said "127 dBm", Hunt always said FOUND, and Familiar takeovers ignored distance.
     In a mixed fleet, un-upgraded watches win Familiar takeovers until all are upgraded.
