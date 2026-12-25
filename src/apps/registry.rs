@@ -124,7 +124,7 @@ pub static REGISTRY: &[AppDescriptor] = &[
     AppDescriptor { state: AppState::Hunt,       name: "Hunt",        icon_id: 10, accent: 0xff7a3d, section: Games,  kind: Overlay,     flags: AppFlags::NONE },    // idx 8
     AppDescriptor { state: AppState::Energy,     name: "Energy",      icon_id: 11, accent: 0x35e0b0, section: System, kind: Overlay,     flags: AppFlags::WIFI },    // idx 9
     AppDescriptor { state: AppState::Climate,    name: "Climate",     icon_id: 12, accent: 0xff9d5c, section: System, kind: Overlay,     flags: AppFlags::WIFI },    // idx 10
-    AppDescriptor { state: AppState::Voice,      name: "Voice",       icon_id: 7,  accent: 0xa78bfa, section: Audio,  kind: Overlay,     flags: AppFlags::WIFI },    // idx 11
+    AppDescriptor { state: AppState::Ask,        name: "Ask",         icon_id: 7,  accent: 0xa78bfa, section: Audio,  kind: Overlay,     flags: AppFlags::WIFI },    // idx 11
     AppDescriptor { state: AppState::Sound,      name: "Sound",       icon_id: 8,  accent: 0x4fd6ff, section: Audio,  kind: Overlay,     flags: AppFlags::NONE },    // idx 12
     AppDescriptor { state: AppState::Theme,      name: "Theme",       icon_id: 13, accent: 0xa78bfa, section: System, kind: Overlay,     flags: AppFlags::NONE },    // idx 13
     AppDescriptor { state: AppState::Lights,     name: "Lights",      icon_id: 14, accent: 0xffb454, section: System, kind: Overlay,     flags: AppFlags::WIFI },    // idx 14
@@ -138,6 +138,7 @@ pub static REGISTRY: &[AppDescriptor] = &[
     // JP's watch behaves exactly as it does today.
     #[cfg(feature = "story")]
     AppDescriptor { state: AppState::Story,      name: "Story",       icon_id: 16, accent: 0xa78bfa, section: Audio,  kind: Overlay,     flags: AppFlags::WIFI },    // idx 16
+    AppDescriptor { state: AppState::Message,    name: "Message",     icon_id: 17, accent: 0x35e0b0, section: Audio,  kind: Overlay,     flags: AppFlags::WIFI },    // idx 16, or 17 with `story`
 ];
 
 impl AppDescriptor {
@@ -151,10 +152,10 @@ impl AppDescriptor {
     pub fn hardware_present(&self) -> bool {
         match self.state {
             AppState::Maze => cfg!(feature = "has-imu"), // tilt-driven
-            // Voice needs mic capture (has-audio-in); Sound is playback-only
+            // Ask and Message need mic capture (has-audio-in); Sound is playback-only
             // (has-audio-out). The S3 has out but not in yet, so Sound is present
-            // there and Voice is not — the honest per-capability split.
-            AppState::Voice => cfg!(feature = "has-audio-in"),
+            // there and they are not — the honest per-capability split.
+            AppState::Ask | AppState::Message => cfg!(feature = "has-audio-in"),
             AppState::Sound => cfg!(feature = "has-audio-out"),
             _ => true,
         }

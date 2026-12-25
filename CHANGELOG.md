@@ -23,12 +23,17 @@ guard, and the weather fetch fix, all below); fold into the next release heading
     and drops audio (esp-hal #6590).
   - **OTA writes use whole-partition grants** checked by `flash-guard::check_partition` (#55).
   - **CYD-C5 main heap 96 -> 90 KB** to keep its stack above the floor. The S3 board is type-checked only.
-- **Ask the watch a question.** On the Voice screen, what you said now goes to a language model, and its
-  answer appears on the screen and is read aloud. Touch the screen to cancel or to stop the voice; a muted
-  watch only shows the answer. Needs `LLM_HOST`, `BIFROST_API_KEY` and, for the voice, `DEEPGRAM_API_KEY`
-  at build time; `LLM_MODEL` picks the model. Each question stands alone: the model is not told the
-  earlier ones. As before, the other watches get the transcript, but not the answer.
-- **Speech to text without the bridge.** Hold-to-talk on the Voice screen now streams straight to Deepgram
+- **Voice is now two apps, Ask and Message.** Both are hold-to-talk.
+  - **Ask** sends your question to a language model, shows the answer and reads it aloud. Touch the screen
+    to cancel or to stop the voice; a muted watch only shows the answer. Nothing goes to other watches any
+    more. Needs `LLM_HOST`, `BIFROST_API_KEY` and, for the voice, `DEEPGRAM_API_KEY` at build time;
+    `LLM_MODEL` picks the model. Each question stands alone: the model is not told the earlier ones.
+  - **Message** sends what you said to the watches nearby and shows who is there. It leaves WiFi first and
+    sends on the mesh's channel: before, a message went out on the WiFi's channel, where idle watches do
+    not listen. It is sent several times (receivers drop the copies), and long ones are split, not cut off
+    at 96 bytes. Messages are broadcast unencrypted.
+  - A button mapped to "Voice" now opens Ask; "Message" is a new button action.
+- **Speech to text without the bridge.** Hold-to-talk now streams straight to Deepgram
   over a secure WebSocket. The screen says "connecting" until it is ready (about 1 s on the first press,
   0.1-0.6 s after that), then "listening". Needs `DEEPGRAM_API_KEY` at build time; without it the bridge
   is used as before.

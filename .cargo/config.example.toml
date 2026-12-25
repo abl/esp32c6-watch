@@ -22,7 +22,7 @@ target = "riscv32imac-unknown-none-elf"
 # "LLM_HOST is not set". The server's certificate must chain to ISRG Root X2.
 #   LLM_HOST="llm.example.com"
 #   BIFROST_API_KEY="your-gateway-key"
-#   LLM_MODEL="..."         # which model answers on the Voice screen; default cerebras/gpt-oss-120b
+#   LLM_MODEL="..."         # which model answers in the Ask app; default cerebras/gpt-oss-120b
 # Keys end up readable in the firmware image. Never share an ELF or .bin built with them.
 #   WIFI_LIST_HOST="..."    # cloud/wifi-list; leave both out to use only the saved network
 #   WIFI_LIST_TOKEN="..."

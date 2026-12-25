@@ -95,12 +95,11 @@ export component AppIcon {
         Rectangle { x: 22px; y: 29px; width: 18px; height: 3px; background: root.tint; }
         Rectangle { x: 32px; y: 8px;  width: 6px;  height: 6px; border-radius: 3px; background: root.tint; } // ball
     }
-    // 7 — Voice: a mic (head capsule + stand + base). Drawn, ready for its tile
-    // once the voice feature lands in LAUNCHER_APPS (no live tile yet).
+    // 7 — Ask: a question mark in a ring.
     if root.id == 7: Rectangle {
-        Rectangle { x: 15px; y: 4px; width: 16px; height: 26px; border-radius: 8px; background: root.tint; }
-        Rectangle { x: 21px; y: 31px; width: 4px; height: 8px; background: root.tint; }
-        Rectangle { x: 12px; y: 40px; width: 22px; height: 3px; border-radius: 1.5px; background: root.tint; }
+        Rectangle { x: 3px; y: 3px; width: 40px; height: 40px; border-radius: 20px; border-width: 3px; border-color: root.tint; }
+        Text { x: 0px; y: 0px; width: 46px; height: 46px; horizontal-alignment: center; vertical-alignment: center;
+            text: "?"; color: root.tint; font-size: 22px; font-weight: 700; }
     }
     // 8 — Radio scan: a spectrum of bars (matches the RS5 energy strip). Drawn,
     // ready for its tile once radio-scan lands (no live tile yet).
@@ -173,6 +172,15 @@ export component AppIcon {
         Rectangle { x: 33px; y: 37px; width: 6px;  height: 6px;  border-radius: 3px;  background: root.tint.with-alpha(0.55); }
         Rectangle { x: 41px; y: 30px; width: 4px;  height: 4px;  border-radius: 2px;  background: root.tint.with-alpha(0.4); }
     }
+    // 17 — Message: a speech bubble with three dots.
+    if root.id == 17: Rectangle {
+        Rectangle { x: 3px;  y: 6px;  width: 40px; height: 27px; border-radius: 9px; border-width: 3px; border-color: root.tint; }
+        Rectangle { x: 11px; y: 31px; width: 9px;  height: 4px; background: root.tint; }
+        Rectangle { x: 11px; y: 35px; width: 5px;  height: 4px; background: root.tint; }
+        Rectangle { x: 12px; y: 17px; width: 5px;  height: 5px; border-radius: 2.5px; background: root.tint; }
+        Rectangle { x: 21px; y: 17px; width: 5px;  height: 5px; border-radius: 2.5px; background: root.tint; }
+        Rectangle { x: 30px; y: 17px; width: 5px;  height: 5px; border-radius: 2.5px; background: root.tint; }
+    }
     // 16 — Story (#story): an open book, with a sound arc off the right page to
     // say "this one is read aloud" rather than just "text".
     if root.id == 16: Rectangle {
@@ -230,7 +238,7 @@ export component LauncherOverlay {
     callback launch-app(int);
     // Flat page-major tile list from Rust (build_launcher_pages): page-count
     // pages × 9 slots, padded with present:false. AUDIO is page 0 (Rust emits
-    // it first) so Voice/Sound are reachable the instant the launcher opens.
+    // it first) so Ask/Sound are reachable the instant the launcher opens.
     in property <[LauncherTile]> tiles: [];
     // One section title per page ("AUDIO" / "GAMES" / "SYSTEM").
     in property <[string]> titles: [];

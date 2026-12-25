@@ -71,7 +71,7 @@ const SAY_PREFIX: &[u8] = b"SMOLv1 SAY ";
 /// Max transcription bytes on the wire. 250 B ESP-NOW limit − prefix(11) −
 /// id(3) − space(1) leaves 235; clipped to the shade's body capacity since
 /// that is all the receiver can render anyway.
-pub const SAY_TEXT_CAP: usize = 96;
+pub const SAY_TEXT_CAP: usize = say_proto::FRAME;
 
 /// CFG broadcast target sentinel — a fleet-global config (e.g. units).
 const CFG_TARGET_ALL: u8 = 255;
@@ -370,6 +370,8 @@ impl RelayTx {
 pub struct SmolMesh {
     id: u8,
     peers: Vec<Peer>,
+    /// SAY frames shown lately: senders repeat them.
+    says: say_proto::Repeats,
     /// unix = uptime_secs + offset, once known.
     unix_offset: Option<i64>,
     /// Unix time of the last *authoritative* sync (ours = NTP; inherited on adopt).
@@ -623,6 +625,7 @@ impl SmolMesh {
         Self {
             id,
             peers: Vec::new(),
+            says: say_proto::Repeats::default(),
             unix_offset: None,
             synced_at: 0,
             last_ack_for_us_ms: 0,
@@ -1151,7 +1154,7 @@ impl SmolMesh {
 
     /// Broadcast a voice transcription to the fleet: `"SMOLv1 SAY NNN <text>"`.
     ///
-    /// Fire-and-forget, single frame. `text` is clipped to [`SAY_TEXT_CAP`] on a
+    /// Fire-and-forget, single frame; `net/message.rs` splits and repeats. `text` is clipped to [`SAY_TEXT_CAP`] on a
     /// CHAR BOUNDARY (a mid-codepoint cut would make the receiver's
     /// `from_utf8` reject the whole frame and silently drop the message).
     pub async fn send_say(&mut self, esp_now: &mut EspNow, text: &str) {
@@ -1334,6 +1337,9 @@ impl SmolMesh {
             let mut s: heapless::String<SAY_TEXT_CAP> = heapless::String::new();
             let _ = s.push_str(clip_str(text, SAY_TEXT_CAP));
             self.upsert_peer(src, Some(from_id), now_ms, rssi);
+            if !self.says.is_new(from_id, &s, now_ms) {
+                return None; // a copy
+            }
             println!("[MESH] say from id{from_id} ({} B)", s.len());
             return Some(MeshEvent::Say { from_id, text: s, mac: src });
         }

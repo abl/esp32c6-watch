@@ -1,22 +1,25 @@
 import { Theme, PageTitle } from "theme.slint";
 import { OverlaySwallow, BackChevron } from "controls.slint";
 
-// Voice-to-text screen (push-to-talk → stream mic → transcript back). Standalone
+// The Ask and Message apps' screen (push-to-talk → stream mic → transcript → answer, or
+// the transcript to the watches nearby). Standalone
 // overlay-style component, like SoundLevel (MC4) / RadioScanOverlay (RS5). Pure
 // presentation + PTT input events; the mic stream + STT bridge live in the loop.
 // NOT wired into WatchShell/main.rs yet — that's the MC5-style wiring, a clean
 // drop-in once main.rs frees up.
 //
 // Interface (for the wiring layer):
+//   in property <int>    mode        : 0 ask · 1 message to other watches · 2 note for the story
 //   in property <int>    voice-state : 0 idle · 1 listening · 2 sending · 3 result · 4 error · 5 connecting
-//                                    6 waiting for the answer · 7 reading it aloud
+//                                    6 waiting for the answer / sending the message · 7 reading the answer aloud
 //   in property <float>  level       : input level 0..1 (drives the listening pulse)
 //   in property <string> transcript  : recognised text (shown in state 3)
-//   in property <string> answer      : the assistant's answer (states 3 and 7; "" = none)
+//   in property <string> answer      : the assistant's answer (states 3 and 7), or what became of the message (3); "" = none
 //   in property <string> error-text  : message shown in state 4
 //   callback ptt-pressed()  : finger down on the button  → start capture
 //   callback ptt-released() : finger up / cancel          → stop + send
 export component VoicePage {
+    in property <int> mode: 0;
     in property <int> voice-state: 0;
     in property <float> level: 0.0;
     in property <string> transcript;
@@ -38,7 +41,7 @@ export component VoicePage {
     Rectangle { width: 100%; height: 100%; background: Theme.bg; }
     OverlaySwallow {} // #54: chrome beneath must never be hit-testable
 
-    PageTitle { title: "VOICE"; }
+    PageTitle { title: root.mode == 1 ? "MESSAGE" : (root.mode == 2 ? "NOTE" : "ASK"); }
 
     // Back chevron — shared BackChevron component (controls.slint): one canonical
     // 78x64 placement so overlays never drift. Right-swipe also closes (Rust
@@ -50,7 +53,7 @@ export component VoicePage {
     if root.voice-state == 0: Text {
         x: (parent.width - self.width) / 2;
         y: 200px;
-        text: "Hold to talk";
+        text: root.mode == 1 ? "Hold to say a message" : (root.mode == 2 ? "Hold to say a note" : "Hold to ask");
         color: Theme.soft;
         font-size: 22px;
         letter-spacing: 1px;
@@ -104,18 +107,19 @@ export component VoicePage {
         letter-spacing: 2px;
     }
 
-    // question — one line above its answer, or above "thinking"
+    // The small line: the question above its answer or above "thinking", or what is
+    // happening to the message.
     if root.voice-state >= 6 || (root.voice-state == 3 && root.answer != ""): Text {
         x: 34px;
         y: 88px;
         width: parent.width - 68px;
         horizontal-alignment: center;
         overflow: elide;
-        text: root.transcript;
+        text: root.mode != 1 ? root.transcript : (root.voice-state == 6 ? "sending to nearby watches\u{2026}" : root.answer);
         color: Theme.dim;
         font-size: 14px;
     }
-    if root.voice-state == 6: Text {
+    if root.voice-state == 6 && root.mode != 1: Text {
         x: (parent.width - self.width) / 2;
         y: 200px;
         text: "THINKING...";
@@ -123,7 +127,7 @@ export component VoicePage {
         font-size: 20px;
         letter-spacing: 2px;
     }
-    if root.voice-state == 7 || (root.voice-state == 3 && root.answer != ""): Text {
+    if root.voice-state == 7 || (root.voice-state == 3 && root.answer != "") || (root.voice-state == 6 && root.mode == 1): Text {
         x: 24px;
         y: 112px;
         width: parent.width - 48px;
@@ -132,7 +136,7 @@ export component VoicePage {
         vertical-alignment: center;
         wrap: word-wrap;
         overflow: elide;
-        text: root.answer;
+        text: root.mode == 1 ? root.transcript : root.answer;
         color: Theme.ink;
         font-size: 20px;
         font-weight: 600;
@@ -234,10 +238,10 @@ export component VoicePage {
         y: 452px;
         text: root.voice-state == 1 ? "release to send"
             : (root.voice-state == 2 ? ""
-            : (root.voice-state == 6 ? "tap to cancel"
+            : (root.voice-state == 6 ? (root.mode == 1 ? "" : "tap to cancel")
             : (root.voice-state == 7 ? "tap to stop"
             : (root.voice-state == 5 ? "keep holding \u{2014} listens when ready"
-            : (root.voice-state == 3 ? "hold to talk again"
+            : (root.voice-state == 3 ? (root.mode == 1 ? "hold for another message" : "hold to talk again")
             : (root.voice-state == 4 ? "hold to retry" : "press \u{0026} hold"))))));
         color: Theme.dim;
         font-size: 14px;

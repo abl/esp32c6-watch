@@ -1,0 +1,8 @@
+[package]
+name = "say-proto"
+version = "0.1.0"
+edition = "2021"
+description = "Spoken messages between watches: fitting them into frames, and dropping repeats"
+
+[dependencies]
+heapless = "0.9"

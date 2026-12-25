@@ -398,6 +398,8 @@ mic-dsp = { path = "crates/mic-dsp" }
 # both mesh peer names (src/net/names.rs re-export) and the device sigil
 # (src/net/sigil.rs).
 sigil-id = { path = "crates/sigil-id" }
+# Host-tested: spoken messages between watches (src/net/message.rs).
+say-proto = { path = "crates/say-proto" }
 # Read-aloud protocol core: notification->speech composition, JSON request
 # encoding (escapes attacker-influenced MQTT text), bridge HTTP response
 # framing, 16 kHz chunk math. Host-unit-tested; feeds src/net/voice_tts.rs.

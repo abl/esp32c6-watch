@@ -164,7 +164,9 @@ const OVERLAYS: &[Overlay] = &[
     Overlay { state: AppState::Climate, is_open: WatchShell::get_climate_open, set_open: WatchShell::set_climate_open, close: OverlayClose::Cell(|r| r.climate_closed.set(true)) },
     Overlay { state: AppState::Lights, is_open: WatchShell::get_lights_open, set_open: WatchShell::set_lights_open, close: OverlayClose::Cell(|r| r.lights_closed.set(true)) },
     Overlay { state: AppState::Ping, is_open: WatchShell::get_ping_open, set_open: WatchShell::set_ping_open, close: OverlayClose::Flag },
-    Overlay { state: AppState::Voice, is_open: WatchShell::get_voice_open, set_open: WatchShell::set_voice_open, close: OverlayClose::Flag },
+    // Two apps, one page (`voice-mode` tells it which).
+    Overlay { state: AppState::Ask, is_open: WatchShell::get_ask_open, set_open: WatchShell::set_ask_open, close: OverlayClose::Flag },
+    Overlay { state: AppState::Message, is_open: WatchShell::get_message_open, set_open: WatchShell::set_message_open, close: OverlayClose::Flag },
     Overlay { state: AppState::Sound, is_open: WatchShell::get_mic_open, set_open: WatchShell::set_mic_open, close: OverlayClose::Flag },
     // #story. `Flag` rather than `Cell`: the WiFi hold is edge-tracked off
     // `app_state == Story` in the loop, so clearing the flag drops it on the very
@@ -217,7 +219,7 @@ pub struct ShellRequests {
     /// so the auto-dismiss clock is disarmed with the overlay.
     pub ping_pulse_tap: Cell<bool>,
     /// Voice PTT (#42): `pressed` is the finger-down that starts capture (drained
-    /// by the loop when app_state == Voice). `released` is advisory — the loop's
+    /// by the loop when app_state == Ask or Message). `released` is advisory — the loop's
     /// release watcher keys off the physical touch INT pin, since the Slint
     /// release callback can't fire while the loop is parked streaming the hold.
     pub voice_ptt_pressed: Cell<bool>,
@@ -779,7 +781,7 @@ impl ShellUi {
             // Overlays are full-screen over the scene, so whichever is open
             // swallows ALL nav swipes (no paging behind it) and a Right-swipe
             // closes it. Table-driven (`OVERLAYS`, in check order): stateless
-            // overlays (WLED/Hunt/Voice/Sound) clear their flag directly;
+            // overlays (WLED/Hunt/Ask/Message/Sound) clear their flag directly;
             // energy/climate fire a close CELL instead so main.rs also releases
             // the WiFi hold — a direct flag-clear would strand WiFi because the
             // cell drain (which frees the radio + restores mesh) would never run.
@@ -1456,13 +1458,28 @@ impl ShellUi {
         }
     }
 
-    pub fn set_voice_open(&self, open: bool) {
+    /// Opens the push-to-talk page, empty: 0 Ask · 1 Message · 2 a note for the story
+    /// (an `Ask` as far as the app state goes).
+    pub fn open_voice(&self, mode: i32) {
         let Some(ui) = self.ui.as_ref() else { return; };
-        ui.set_voice_open(open);
+        ui.set_voice_mode(mode);
+        ui.set_voice_state(0);
+        ui.set_voice_transcript(SharedString::default());
+        ui.set_voice_answer(SharedString::default());
+        ui.set_voice_error(SharedString::default());
+        ui.set_ask_open(mode != 1);
+        ui.set_message_open(mode == 1);
+    }
+
+    #[cfg(feature = "story")]
+    pub fn close_voice(&self) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_ask_open(false);
+        ui.set_message_open(false);
     }
 
     /// Voice UI state: 0 idle · 1 listening · 2 sending · 3 result · 4 error · 5 connecting ·
-    /// 6 waiting for the answer · 7 reading it aloud.
+    /// 6 waiting for the answer, or sending the message · 7 reading the answer aloud.
     pub fn set_voice_state(&self, state: i32) {
         let Some(ui) = self.ui.as_ref() else { return; };
         ui.set_voice_state(state);
@@ -1483,7 +1500,8 @@ impl ShellUi {
         ui.set_voice_transcript(SharedString::from(text));
     }
 
-    /// The assistant's answer, shown under the transcript in state 3. "" = none.
+    /// The assistant's answer, or what became of the message, shown with the transcript
+    /// in state 3. "" = none.
     pub fn set_voice_answer(&self, text: &str) {
         let Some(ui) = self.ui.as_ref() else { return; };
         ui.set_voice_answer(SharedString::from(text));

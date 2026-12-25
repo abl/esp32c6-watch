@@ -40,8 +40,8 @@
 //!                          key or the content (feature `https`)
 //!   - `https release`    — free the saved TLS sessions, as a screen that uses
 //!                          HTTPS does when it closes
-//!   - `stt <ms>`         — on the Voice screen: hold the talk button for that long
-//!   - `ask <question>`   — on the Voice screen: as if this had been said
+//!   - `stt <ms>`         — on the Ask or Message screen: hold the talk button for that long
+//!   - `ask <words>`      — on the Ask or Message screen: as if this had been said
 //!   - `ping` / `help`
 
 use core::cell::RefCell;
@@ -255,7 +255,7 @@ pub const ARM_BUDGET_US: u32 = 10_000;
 
 /// `stt <ms>`: a pretend hold of the talk button. 0 = none.
 pub static STT_HOLD_MS: AtomicU32 = AtomicU32::new(0);
-/// `ask <question>`: as if this had been said on the Voice screen.
+/// `ask <words>`: as if this had been said on the Ask or Message screen.
 #[cfg(feature = "https")]
 pub static ASK: Mutex<RefCell<Option<alloc::string::String>>> = Mutex::new(RefCell::new(None));
 /// Worst loop-body duration since the last `perf` read (µs).
@@ -337,7 +337,7 @@ pub async fn debug_console_task(mut usb: UsbSerialJtag<'static, Async>) -> ! {
 }
 
 /// Listed in `help` only where it exists, like `heap`.
-const HELP_HTTPS: &str = if cfg!(feature = "https") { " | stt <ms> | ask <question> | https [release]" } else { "" };
+const HELP_HTTPS: &str = if cfg!(feature = "https") { " | stt <ms> | ask <words> | https [release]" } else { "" };
 
 fn handle_line(bytes: &[u8]) {
     let s = match core::str::from_utf8(bytes) {
@@ -545,7 +545,7 @@ fn handle_line(bytes: &[u8]) {
             println!("[DBGCON] ok chime sent={} first={}B err={}", sent, n, err);
         }
         #[cfg(feature = "https")]
-        // On the Voice screen: as if the button were held for this long.
+        // On the Ask or Message screen: as if the button were held for this long.
         "stt" => match it.next().and_then(|v| v.parse::<u32>().ok()) {
             Some(ms @ 1..=20_000) => {
                 STT_HOLD_MS.store(ms, Ordering::Relaxed);
@@ -560,7 +560,7 @@ fn handle_line(bytes: &[u8]) {
                 critical_section::with(|cs| *ASK.borrow(cs).borrow_mut() = question);
                 println!("[DBGCON] ok ask");
             }
-            None => println!("[DBGCON] err usage: ask <question>"),
+            None => println!("[DBGCON] err usage: ask <words>"),
         },
         #[cfg(feature = "https")]
         "https" => {

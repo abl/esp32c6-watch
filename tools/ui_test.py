@@ -57,9 +57,10 @@ import time
 REGISTRY = [
     "Snake", "WorldSnake", "Game2048", "Tetris", "Flappy", "Maze",   # 0-5
     "Settings",                                                       # 6
-    "Wled", "Hunt", "Energy", "Climate", "Voice", "Sound", "Theme",  # 7-13
+    "Wled", "Hunt", "Energy", "Climate", "Ask", "Sound", "Theme",  # 7-13
     "Lights",                                                         # 14
     "Ping",                                                           # 15
+    "Message",                                                        # 16 (17 in `story` builds)
 ]
 THEME_IDX = REGISTRY.index("Theme")    # 13
 LIGHTS_IDX = REGISTRY.index("Lights")  # 14
@@ -497,8 +498,8 @@ def run_swallow(w: Watch) -> int:
     # Settings: its own dots shadow the DOTS point and its chevron owns the
     # top-left, so it takes the BLE probe (x141 clears the chevron at x14-92).
     for idx, name in [(6, "Settings"), (7, "Wled"), (8, "Hunt"), (9, "Energy"),
-                      (10, "Climate"), (11, "Voice"), (12, "Sound"),
-                      (13, "Theme"), (14, "Lights")]:
+                      (10, "Climate"), (11, "Ask"), (12, "Sound"),
+                      (13, "Theme"), (14, "Lights"), (16, "Message")]:
         w.home()
         w.launch(idx)
         st = w.state()

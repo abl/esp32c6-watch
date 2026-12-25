@@ -88,16 +88,19 @@ pub enum ButtonAction {
     Shutdown,
     Launcher,
     Ping,
-    Voice,
+    /// The Ask app. Was "Voice", which did both this and `Message`.
+    Ask,
     /// Read the newest notification aloud (#read-aloud). The on-demand
     /// trigger for [`SpeakMode::OnDemand`] until the shade grows a speaker
     /// control — mapping a button needs no .slint change.
     Speak,
+    /// The Message app.
+    Message,
 }
 
 impl ButtonAction {
     /// Total variants — the cycle-picker wraps through `0..COUNT`.
-    pub const COUNT: u8 = 10;
+    pub const COUNT: u8 = 11;
 
     pub const fn as_u8(self) -> u8 {
         self as u8
@@ -113,8 +116,9 @@ impl ButtonAction {
             5 => ButtonAction::Shutdown,
             6 => ButtonAction::Launcher,
             7 => ButtonAction::Ping,
-            8 => ButtonAction::Voice,
+            8 => ButtonAction::Ask,
             9 => ButtonAction::Speak,
+            10 => ButtonAction::Message,
             _ => ButtonAction::None,
         }
     }
@@ -135,8 +139,9 @@ impl ButtonAction {
             ButtonAction::Shutdown => "Power off",
             ButtonAction::Launcher => "Launcher",
             ButtonAction::Ping => "Ping",
-            ButtonAction::Voice => "Voice",
+            ButtonAction::Ask => "Ask",
             ButtonAction::Speak => "Read aloud",
+            ButtonAction::Message => "Message",
         }
     }
 }

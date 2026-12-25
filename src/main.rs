@@ -2480,9 +2480,13 @@ async fn main(_spawner: Spawner) -> ! {
     // so the latch can never survive into a dim/AOD/screen-off transition.
     const VOICE_LATCH_WINDOW: Duration = Duration::from_secs(30);
     let mut voice_latch: Option<Instant> = None;
-    // The Voice screen has an answer, to go back to after a press that was only a tap.
-    #[cfg(feature = "https")]
+    // The push-to-talk page has an answer, to go back to after a press that was only a tap.
     let mut voice_answered = false;
+    // The message being sent, and whether the Message app wants WiFi: until something was
+    // said, and again from the next press on. In between the watch stays on the mesh's
+    // channel, where it can hear a reply.
+    let mut message: Option<alloc::boxed::Box<crate::net::message::Message>> = None;
+    let mut message_online = false;
     let mut voice_latch_up: u8 = 0;
     // #28 sound-level meter: whether the ADC+METER gate are currently armed, and
     // the decaying peak-hold value (dBFS). Only touched while app_state==Sound.
@@ -2856,7 +2860,8 @@ async fn main(_spawner: Spawner) -> ! {
                 | AppState::Climate
                 | AppState::Lights
                 | AppState::Ping
-                | AppState::Voice
+                | AppState::Ask
+                | AppState::Message
                 | AppState::Story
                 | AppState::Theme
                 | AppState::Settings => {
@@ -2913,7 +2918,7 @@ async fn main(_spawner: Spawner) -> ! {
         // 300ms) and the ready→auto-fire hop stay snappy. NET_WAKE already
         // wakes us the instant the phase flips; this bounds the finger polls.
         // Latch lifetime is ≤30s (and ≤~300ms once the finger lifts).
-        let tick = if voice_latch.is_some() {
+        let tick = if voice_latch.is_some() || message.is_some() {
             tick.min(Duration::from_millis(100))
         } else {
             tick
@@ -4134,6 +4139,42 @@ async fn main(_spawner: Spawner) -> ! {
                     mesh.tick(&mut esp_now, now_ms, uptime_secs).await;
                     mesh.elect_tick(&mut esp_now, now_ms).await;
                 }
+                // The Message app's message, also if the user has left the app.
+                let sent = match &mut message {
+                    Some(m) => m.tick(&mut mesh, &mut esp_now, mesh_channel_pinned).await,
+                    None => None,
+                };
+                if let Some(sent) = sent {
+                    message = None;
+                    let mut rows = [PeerView::default(); MESH_MAX_ROWS];
+                    let n = mesh.peers(Instant::now().as_millis(), &mut rows);
+                    let mut near = rows[..n]
+                        .iter()
+                        .filter(|p| p.age_ms < crate::net::smol_mesh::PEER_STALE_MS)
+                        .filter_map(|p| p.id.filter(|&id| id != node_id).map(|id| ping_sigil(id, p.mac)));
+                    let (first, more) = (near.next(), near.count());
+                    use crate::net::message::Sent;
+                    use core::fmt::Write as _;
+                    let mut line = heapless::String::<64>::new();
+                    let _ = match (sent, first) {
+                        (Sent::OnWifiOnly, _) => line.push_str("Sent, but only to watches on this WiFi"),
+                        (_, None) => line.push_str("Sent, but no other watch is near"),
+                        (_, Some(name)) if more == 0 => {
+                            write!(line, "Sent. Nearby: {name}").map_err(|_| Default::default())
+                        }
+                        (_, Some(_)) => {
+                            write!(line, "Sent. {} watches nearby", more + 1).map_err(|_| Default::default())
+                        }
+                    };
+                    println!("[SEND] {line}");
+                    if app_state == AppState::Message {
+                        shell.set_voice_answer(&line);
+                        shell.set_voice_state(3);
+                        voice_answered = true;
+                        last_interaction = now;
+                        shell.request_redraw();
+                    }
+                }
                 // Fold our own scan into the election. The observations come
                 // from net_task (it owns the radio, so it owns the scans) and
                 // `landed_channel` is the channel we ACTUALLY associated on —
@@ -4730,13 +4771,17 @@ async fn main(_spawner: Spawner) -> ! {
                         app_state = AppState::Watchface;
                         shell.req.launch.set(Some(AppState::Ping));
                     }
-                    ButtonAction::Voice => {
+                    ButtonAction::Ask | ButtonAction::Message => {
                         if fb.is_some() {
                             sessions.suspend(app_state);
                             fb = None;
                         }
                         app_state = AppState::Watchface;
-                        shell.req.launch.set(Some(AppState::Voice));
+                        shell.req.launch.set(Some(if action == ButtonAction::Message {
+                            AppState::Message
+                        } else {
+                            AppState::Ask
+                        }));
                     }
                     ButtonAction::Speak => {
                         // On-demand read-aloud. Serviced at the speak site (it
@@ -4875,7 +4920,8 @@ async fn main(_spawner: Spawner) -> ! {
             | AppState::Climate
             | AppState::Lights
             | AppState::Ping
-            | AppState::Voice
+            | AppState::Ask
+            | AppState::Message
             | AppState::Story
             | AppState::Sound
             | AppState::Theme
@@ -4893,7 +4939,8 @@ async fn main(_spawner: Spawner) -> ! {
                         | AppState::Climate
                         | AppState::Lights
                         | AppState::Ping
-                        | AppState::Voice
+                        | AppState::Ask
+                        | AppState::Message
                         | AppState::Story
                         | AppState::Sound
                         | AppState::Theme
@@ -5139,7 +5186,8 @@ async fn main(_spawner: Spawner) -> ! {
                         story_hold_up = story_want;
                     }
                 }
-                let voice_want = app_state == AppState::Voice;
+                let voice_want = app_state == AppState::Ask
+                    || (app_state == AppState::Message && message_online);
                 if voice_want != voice_hold_up {
                     let cmd = if voice_want {
                         crate::net::net_task::NetCmd::Raise(crate::net::net_task::Hold::Voice)
@@ -5520,23 +5568,47 @@ async fn main(_spawner: Spawner) -> ! {
                     debug_console::STT_HOLD_MS.swap(0, core::sync::atomic::Ordering::Relaxed);
                 #[cfg(not(feature = "debug-console"))]
                 let pretend_hold = 0u32;
-                let voice_pressed = voice_pressed || pretend_hold > 0;
+                let voice_page = matches!(app_state, AppState::Ask | AppState::Message);
+                let mut voice_pressed = voice_page && (voice_pressed || pretend_hold > 0);
+                if voice_pressed && app_state == AppState::Message {
+                    if message.is_some() {
+                        voice_pressed = false; // the last one is still going out
+                    } else if !mesh_enabled {
+                        voice_pressed = false;
+                        shell.set_voice_error("Mesh is off - turn it on in Settings");
+                        shell.set_voice_state(4);
+                        shell.request_redraw();
+                    } else {
+                        message_online = true;
+                    }
+                }
                 let _ = shell.req.voice_ptt_released.take();
                 // STT needs WiFi associated AND DHCP landed. A press before
                 // that no longer drops (#22 press-once): it LATCHES — the
-                // Voice screen already holds Hold::Voice (raised on the
+                // page already holds Hold::Voice (raised on the
                 // screen-open edge above), so net_task is bringing the link
                 // up; when phase goes ready the latch fires the capture
                 // through the SAME entry below, exactly as if just pressed.
                 let voice_net_ready = net.phase.ready();
                 // What was said, once there is something to answer.
-                #[cfg(all(feature = "https", feature = "debug-console"))]
-                let mut voice_question =
-                    critical_section::with(|cs| debug_console::ASK.borrow(cs).borrow_mut().take())
-                        .filter(|_| app_state == AppState::Voice && voice_net_ready);
-                #[cfg(all(feature = "https", not(feature = "debug-console")))]
+                #[cfg(feature = "https")]
                 let mut voice_question = None::<alloc::string::String>;
-                if app_state == AppState::Voice && voice_pressed && !voice_net_ready {
+                #[cfg(all(feature = "https", feature = "debug-console"))]
+                if app_state == AppState::Message || voice_net_ready {
+                    let said = critical_section::with(|cs| debug_console::ASK.borrow(cs).borrow_mut().take());
+                    match said {
+                        Some(text) if app_state == AppState::Message && message.is_none() => {
+                            shell.set_voice_transcript(&text);
+                            shell.set_voice_answer("");
+                            shell.set_voice_state(6); // sending
+                            message = Some(alloc::boxed::Box::new(crate::net::message::Message::new(&text)));
+                            message_online = false;
+                            shell.request_redraw();
+                        }
+                        said => voice_question = said.filter(|_| app_state == AppState::Ask),
+                    }
+                }
+                if voice_pressed && !voice_net_ready {
                     voice_latch = Some(now); // re-press refreshes the window
                     voice_latch_up = 0;
                     shell.set_voice_state(5); // connecting — keep holding
@@ -5551,7 +5623,7 @@ async fn main(_spawner: Spawner) -> ! {
                 // connect_fails>=3 source, deduped — nothing extra posted).
                 let mut voice_latch_fire = false;
                 if let Some(t0) = voice_latch {
-                    if app_state != AppState::Voice {
+                    if !voice_page {
                         // Screen closed — Hold::Voice drops on the edge above;
                         // the latch dies with it.
                         voice_latch = None;
@@ -5580,7 +5652,7 @@ async fn main(_spawner: Spawner) -> ! {
                         }
                     }
                 }
-                if app_state == AppState::Voice
+                if voice_page
                     && (voice_pressed || voice_latch_fire)
                     && voice_net_ready
                 {
@@ -5714,17 +5786,14 @@ async fn main(_spawner: Spawner) -> ! {
                     match result {
                         // Let go before it was ready: back to "Hold to talk".
                         Ok(t) if t.is_empty() && peak_dbfs == i32::MIN => {
-                            #[cfg(feature = "https")]
-                            let state = if voice_answered { 3 } else { 0 };
-                            #[cfg(not(feature = "https"))]
-                            let state = 0;
-                            shell.set_voice_state(state);
+                            shell.set_voice_state(if voice_answered { 3 } else { 0 });
                         }
                         Ok(t) if !t.is_empty() => {
                             #[cfg(feature = "story")]
-                            let is_question = !story_note_pending;
+                            let is_note = story_note_pending;
                             #[cfg(not(feature = "story"))]
-                            let is_question = true;
+                            let is_note = false;
+                            voice_answered = false;
                             shell.set_voice_transcript(t.as_str());
                             shell.set_voice_answer("");
                             shell.set_voice_state(3); // result
@@ -5745,22 +5814,25 @@ async fn main(_spawner: Spawner) -> ! {
                                     Err(e) => println!("[STORY] note failed: {e}"),
                                 }
                                 // Return to Story rather than dropping the user on
-                                // the Voice screen: they came from Story, said one
+                                // the Ask page: they came from Story, said one
                                 // sentence, and the note is a Story action.
-                                shell.set_voice_open(false);
+                                shell.close_voice();
                                 shell.req.launch.set(Some(AppState::Story));
                             }
-                            // Share it with the fleet: the other watch shows it
-                            // as a shade card. Broadcast, fire-and-forget — a
-                            // dropped frame just means no card, which beats a
-                            // retransmit protocol for a convenience feature.
-                            mesh.send_say(&mut esp_now, t.as_str()).await;
-                            #[cfg(feature = "https")]
-                            if is_question && crate::net::ask::enabled() {
-                                voice_question = Some(alloc::string::String::from(t.as_str()));
+                            if app_state == AppState::Message {
+                                // Goes out from the mesh block, once WiFi is gone.
+                                message = Some(alloc::boxed::Box::new(
+                                    crate::net::message::Message::new(t.as_str()),
+                                ));
+                                message_online = false;
+                                shell.set_voice_state(6); // sending
+                            } else if !is_note {
+                                // Private: nothing of this goes to other watches.
+                                #[cfg(feature = "https")]
+                                if crate::net::ask::enabled() {
+                                    voice_question = Some(alloc::string::String::from(t.as_str()));
+                                }
                             }
-                            #[cfg(not(feature = "https"))]
-                            let _ = is_question;
                         }
                         Ok(_) => {
                             // 200 + empty text: tell the user WHY so they can act. A low
@@ -5999,7 +6071,7 @@ async fn main(_spawner: Spawner) -> ! {
                         // push-to-talk screen the user was just sent to.
                         shell.set_story_open(false);
                         story_note_pending = true;
-                        shell.req.launch.set(Some(AppState::Voice));
+                        shell.req.launch.set(Some(AppState::Ask));
                     }
 
                     // #89: the one bounded retry comes due.
@@ -7154,27 +7226,26 @@ async fn main(_spawner: Spawner) -> ! {
                         ping_prev_push = None;
                         shell.set_ping_open(true);
                         app_state = AppState::Ping;
-                    } else if target == AppState::Voice {
-                        // Voice-to-text (#42): a Slint overlay (scene-resident, no
-                        // fb). Open in idle; the PTT flow below drives capture +
-                        // transcript. Reset to idle each open so a prior transcript
-                        // or error doesn't linger.
-                        shell.set_voice_state(0);
-                        shell.set_voice_transcript("");
-                        shell.set_voice_answer("");
-                        shell.set_voice_error("");
-                        #[cfg(feature = "https")]
-                        {
-                            voice_answered = false;
-                        }
-                        shell.set_voice_open(true);
-                        // STT is WiFi-dependent (HTTP to the LAN bridge).
-                        // Hold::Voice rises on the app_state==Voice edge above,
-                        // and drops the same way when the screen closes
-                        // (right-swipe → reconcile → app_state=Watchface) —
-                        // deterministic release, never strands the mesh; a
-                        // manual WiFi-on (Hold::User) is untouched by design.
-                        app_state = AppState::Voice;
+                    } else if matches!(target, AppState::Ask | AppState::Message) {
+                        // Push-to-talk (#42): a Slint overlay (scene-resident, no
+                        // fb). Opens empty; the PTT flow drives the rest. Speech
+                        // to text needs WiFi: Hold::Voice rises on the app_state
+                        // edge above and drops the same way when the screen closes
+                        // (right-swipe → reconcile → app_state=Watchface), so it is
+                        // never stranded, and a manual WiFi-on (Hold::User) is
+                        // untouched by design.
+                        #[cfg(feature = "story")]
+                        let note = story_note_pending;
+                        #[cfg(not(feature = "story"))]
+                        let note = false;
+                        voice_answered = false;
+                        message_online = true;
+                        shell.open_voice(match target {
+                            AppState::Message => 1,
+                            _ if note => 2,
+                            _ => 0,
+                        });
+                        app_state = target;
                     } else if target == AppState::Sound {
                         // Sound-level meter (#28): a Slint overlay (scene-resident,
                         // no fb). NO WiFi — rms_dbfs is local. The per-tick meter
@@ -7352,7 +7423,8 @@ async fn main(_spawner: Spawner) -> ! {
                         | AppState::Climate
                         | AppState::Lights
                         | AppState::Ping
-                        | AppState::Voice
+                        | AppState::Ask
+                        | AppState::Message
                         | AppState::Story
                         | AppState::Sound
                         | AppState::Theme

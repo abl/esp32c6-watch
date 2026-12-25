@@ -103,11 +103,14 @@ pub enum AppState {
     /// (WiFi held while the screen is up, released on close) to view + command
     /// Nest / minisplit setpoints & modes via the Node-RED bridge.
     Climate,
-    /// Voice-to-text (push-to-talk, #42) — a Slint overlay: hold streams mic PCM
-    /// over HTTP to the LAN STT bridge, release shows the transcript. Scene-
-    /// resident (no framebuffer); capture runs in the shared `mic_capture_task`,
-    /// streamed by `voice_stt::stream_utterance` while the button is held.
-    Voice,
+    /// Ask a question aloud (push-to-talk, #42) — a Slint overlay: hold streams the
+    /// mic to speech-to-text, release sends the transcript to the language model and
+    /// reads the answer aloud (`net/ask.rs`). Nothing goes to other watches. The
+    /// Story screen's director notes use it as well.
+    Ask,
+    /// Send a spoken message to the watches nearby (`net/message.rs`). The same page
+    /// and push-to-talk as `Ask`; what was said goes out over the mesh.
+    Message,
     /// Sound-level meter (#28) — a Slint overlay (SoundLevel) showing live dBFS +
     /// peak-hold. Subscribes to the SAME shared `mic_capture_task`/MIC_CH as Voice
     /// (METER gate), draining chunks through `mic_dsp::rms_dbfs`. No WiFi (local).

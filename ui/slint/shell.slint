@@ -168,7 +168,9 @@ export component WatchShell inherits Window {
     // Voice-to-text overlay (#42, push-to-talk). State/level/transcript pushed
     // from the Rust loop; the PTT button emits pressed/released, driven by
     // physical touch (release detected off the INT pin while the loop streams).
-    in-out property <bool> voice-open: false;
+    in-out property <bool> ask-open: false;
+    in-out property <bool> message-open: false; // the same page
+    in property <int> voice-mode: 0;    // 0 ask 1 message 2 story note
     in property <int> voice-state: 0;   // 0 idle 1 listening 2 sending 3 result 4 error 5 connecting 6 thinking 7 speaking
     in property <float> voice-level: 0.0;
     in property <string> voice-transcript;
@@ -419,7 +421,7 @@ export component WatchShell inherits Window {
     property <bool> covered-invisibly: root.launcher-open || root.settings-open
         || root.wled-open || root.hunt-open || root.energy-open
         || root.climate-open || root.lights-open || root.ping-open
-        || root.voice-open || root.mic-open || root.theme-open
+        || root.ask-open || root.message-open || root.mic-open || root.theme-open
         || root.power-menu-open || root.aod;
 
     // Still excluded: `volume-overlay-open` — it is a 320x132 HUD card, not a
@@ -917,9 +919,10 @@ export component WatchShell inherits Window {
         closed => { root.ping-open = false; }
     }
 
-    // ==================== Voice overlay ====================
-    if root.voice-open: VoicePage {
+    // ==================== Ask and Message overlay ====================
+    if root.ask-open || root.message-open: VoicePage {
         width: 100%; height: 100%;
+        mode: root.voice-mode;
         voice-state: root.voice-state;
         level: root.voice-level;
         transcript: root.voice-transcript;
@@ -930,7 +933,7 @@ export component WatchShell inherits Window {
         // Chevron close: clear the flag directly (same as the Theme overlay and
         // the right-swipe Flag path in OVERLAYS). reconcile_overlay picks it up
         // and the Rust loop tears down Voice on the app_state transition.
-        close => { root.voice-open = false; }
+        close => { root.ask-open = false; root.message-open = false; }
     }
 
     // ==================== Story overlay (#story) ====================

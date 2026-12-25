@@ -268,7 +268,9 @@ export component WatchShell inherits Window {
     in property <bool> ping-pulse-open: false;
     in property <string> ping-pulse-from: "";
     in property <bool> ping-pulse-lit: false;
-    in-out property <bool> voice-open: false;
+    in-out property <bool> ask-open: false;
+    in-out property <bool> message-open: false; // the same page
+    in property <int> voice-mode: 0;    // 0 ask 1 message 2 story note
     in property <int> voice-state: 0;
     in property <float> voice-level: 0.0;
     in property <string> voice-transcript;
@@ -436,7 +438,7 @@ export component WatchShell inherits Window {
     property <bool> covered-invisibly: root.launcher-open || root.settings-open
         || root.wled-open || root.hunt-open || root.energy-open
         || root.climate-open || root.lights-open || root.ping-open
-        || root.voice-open || root.mic-open || root.theme-open
+        || root.ask-open || root.message-open || root.mic-open || root.theme-open
         || root.power-menu-open || root.aod;
 
     property <bool> covered: root.covered-invisibly
@@ -872,13 +874,14 @@ export component WatchShell inherits Window {
         closed => { root.ping-open = false; }
     }
 
-    // ==================== Voice overlay ====================
+    // ==================== Ask and Message overlay ====================
     // ⚠️ NO MIC ON THIS BOARD. Kept declared (slint_shell.rs references every
     // member) but dropped from the launcher registry rather than stubbed, per
     // JP: an app that renders and cannot work is a bug report waiting to be
     // filed. The overlay is unreachable, not absent.
-    if root.voice-open: VoicePage {
+    if root.ask-open || root.message-open: VoicePage {
         width: 100%; height: 100%;
+        mode: root.voice-mode;
         voice-state: root.voice-state;
         level: root.voice-level;
         transcript: root.voice-transcript;
@@ -886,7 +889,7 @@ export component WatchShell inherits Window {
         error-text: root.voice-error;
         ptt-pressed => { root.voice-ptt-pressed(); }
         ptt-released => { root.voice-ptt-released(); }
-        close => { root.voice-open = false; }
+        close => { root.ask-open = false; root.message-open = false; }
     }
 
     // ==================== Story overlay (#story) ====================

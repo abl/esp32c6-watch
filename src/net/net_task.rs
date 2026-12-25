@@ -143,7 +143,7 @@ pub enum Hold {
     Burst,
     /// The shared HA MQTT session (Climate / Energy / Lights screens).
     Session,
-    /// The Voice screen (STT upload needs the stack, not the session).
+    /// The Ask and Message apps (STT upload needs the stack, not the session).
     Voice,
     /// An OTA download pending/running. Raised/dropped internally by the
     /// OTA job; listed here so the mask reads whole in logs.

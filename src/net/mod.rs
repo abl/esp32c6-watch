@@ -23,6 +23,8 @@ pub mod net_task;
 // Speech to text without the bridge (`voice_stt`).
 #[cfg(feature = "https")]
 pub mod deepgram;
+// A spoken message to the watches nearby.
+pub mod message;
 // A question to the language model, and its answer read aloud.
 #[cfg(feature = "https")]
 pub mod ask;
