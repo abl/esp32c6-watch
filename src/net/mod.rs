@@ -56,6 +56,8 @@ pub mod https;
 pub mod tls;
 #[cfg(feature = "https")]
 pub mod tls_mem;
+// Buffered push-to-talk capture queue (ADPCM slabs while connecting -> live PCM).
+pub mod voice_buf;
 // Voice-to-text upload (STT bridge). Unwired until MC5 spawns it from main.rs;
 // silence dead-code until then rather than churn per-item attributes.
 #[allow(dead_code)]

@@ -59,10 +59,8 @@ export component VoicePage {
         letter-spacing: 1px;
     }
 
-    // connecting — WiFi is coming up (radio is time-shared with the mesh).
-    // #22 press-once: the press is LATCHED — keep holding and the capture
-    // auto-fires the moment the link + DHCP land (release cancels back to
-    // idle); driven from the Rust loop's voice latch.
+    // connecting — WiFi is still coming up after the user finished speaking
+    // (audio was buffered while talking and will send once connected).
     if root.voice-state == 5: Text {
         x: (parent.width - self.width) / 2;
         y: 200px;
@@ -240,7 +238,7 @@ export component VoicePage {
             : (root.voice-state == 2 ? ""
             : (root.voice-state == 6 ? (root.mode == 1 ? "" : "tap to cancel")
             : (root.voice-state == 7 ? "tap to stop"
-            : (root.voice-state == 5 ? "keep holding \u{2014} listens when ready"
+            : (root.voice-state == 5 ? "tap to cancel"
             : (root.voice-state == 3 ? (root.mode == 1 ? "hold for another message" : "hold to talk again")
             : (root.voice-state == 4 ? "hold to retry" : "press \u{0026} hold"))))));
         color: Theme.dim;

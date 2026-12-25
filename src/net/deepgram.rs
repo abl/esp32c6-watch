@@ -3,11 +3,14 @@
 //!
 //! The same job as [`super::voice_stt`], without the bridge. Protocol: `crates/stt-proto`.
 //!
-//! **Connect first, then record.** A first handshake freezes the executor for about 0.3 s,
-//! six times what the mic's DMA ring holds. So the caller starts the mic only at
-//! [`Phase::Ready`]. Later presses resume the TLS session and are ready much sooner.
+//! **Buffer while connecting.** The caller starts the mic the instant the button goes down
+//! and compresses chunks into [`CaptureBuf`] (~4.25 KB/s ADPCM). When a resumable TLS
+//! session is cached (≤ 5 ms freeze), we open immediately in parallel, drain the buffer,
+//! and switch to live 16 kHz PCM. On a first handshake (~280 ms RSA freeze that would
+//! overrun the 48 ms mic DMA ring), we wait until either capture finishes or the buffer
+//! nears capacity before handshaking, so short utterances lose zero audio.
 
-use core::cell::Cell;
+use core::cell::RefCell;
 
 use embassy_net::Stack;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
@@ -15,7 +18,10 @@ use esp_println::println;
 use heapless::String;
 use stt_proto::{frame, Error, Reader, BINARY, FRAME_EXTRA, TEXT};
 
+use crate::peripherals::mic_capture::MicReceiver;
+
 use super::tls::{self, Host, TlsConn, TlsError};
+use super::voice_buf::{BufferedSource, CaptureBuf};
 use super::voice_stt::{PcmSource, MAX_TRANSCRIPT};
 
 pub(super) const KEY: &str = match option_env!("DEEPGRAM_API_KEY") {
@@ -33,70 +39,119 @@ const HEAD: [&str; 2] = [
 ];
 /// 32 ms of audio per message: two mic chunks.
 const AUDIO: usize = 1024;
-/// WiFi is up by now; this bounds everything up to the server's "go ahead".
+/// Wait for WiFi association + DHCP while audio is buffered in RAM.
+const WIFI_TIMEOUT: Duration = Duration::from_secs(20);
+/// Once WiFi is up: bounds DNS + TCP + TLS + WebSocket 101 upgrade.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// From the end of the audio to the last word. Measured from a Mac: 0.06 s.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Where an utterance is. Shared by the connection and whoever watches the button.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Phase {
-    Connecting,
-    /// Connected. The caller may start the mic, then set `Recording`.
-    Ready,
-    Recording,
-    /// Released before `Ready`: set by the caller.
-    Cancelled,
-    /// Over, well or not. Nobody needs to watch the button any more.
-    Over,
-}
 
 /// This build can transcribe without the bridge.
 pub const fn enabled() -> bool {
     !KEY.is_empty()
 }
 
-/// Transcribes one utterance. `source` ends it by returning 0. Box the future.
-pub async fn utterance<S: PcmSource>(
+/// Transcribes one utterance while mic audio is already being buffered into `buf`.
+/// Returns `Ok("")` on quick-tap / user cancel (`buf.cancelled` or `< min_chunks`).
+/// Box the future (`https::try_pin`).
+pub async fn utterance(
     stack: Stack<'static>,
-    source: &mut S,
-    phase: &Cell<Phase>,
+    buf: &RefCell<CaptureBuf>,
+    rx: &MicReceiver,
+    min_chunks: u32,
 ) -> Result<String<MAX_TRANSCRIPT>, &'static str> {
-    let start = Instant::now();
-    let opened = with_timeout(OPEN_TIMEOUT, open(stack)).await.unwrap_or_else(|_| {
-        println!("[STT] not open after {} s", OPEN_TIMEOUT.as_secs());
-        Err("Speech service timed out")
-    });
-    let result = match opened {
-        Ok((mut conn, mut reader)) => {
-            let open_ms = start.elapsed().as_millis();
-            let resumed = conn.stats().resumed;
-            if phase.get() == Phase::Connecting {
-                phase.set(Phase::Ready);
-            }
-            while phase.get() == Phase::Ready {
-                Timer::after(Duration::from_millis(5)).await;
-            }
-            let r = if phase.get() == Phase::Recording {
-                talk(&mut conn, &mut reader, source, open_ms, resumed).await
-            } else {
-                Ok(String::new())
-            };
-            conn.close().await;
-            r
-        }
-        Err(e) => Err(e),
-    };
-    phase.set(Phase::Over);
+    let result = run(stack, buf, rx, min_chunks).await;
+    buf.borrow_mut().over = true;
     result
 }
 
-async fn open(stack: Stack<'static>) -> Result<(TlsConn<'static>, Reader<MAX_TRANSCRIPT>), &'static str> {
+async fn run(
+    stack: Stack<'static>,
+    buf: &RefCell<CaptureBuf>,
+    rx: &MicReceiver,
+    min_chunks: u32,
+) -> Result<String<MAX_TRANSCRIPT>, &'static str> {
+    // 1. Wait for WiFi + DHCP (bounded). Audio keeps buffering in CaptureBuf meanwhile.
+    let wifi_ok = with_timeout(WIFI_TIMEOUT, async {
+        loop {
+            {
+                let b = buf.borrow();
+                if b.cancelled || (b.capture_done && b.captured_chunks < min_chunks) {
+                    return Ok(false);
+                }
+            }
+            if super::net_task::snapshot().phase.ready() {
+                return Ok(true);
+            }
+            Timer::after(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        println!("[STT] WiFi not ready after {} s", WIFI_TIMEOUT.as_secs());
+        Err("WiFi failed")
+    })?;
+    if !wifi_ok {
+        return Ok(String::new());
+    }
+
+    // 2. On a first (non-resumed) TLS handshake, defer the ~280 ms blocking verify step
+    // until either the user releases or the buffer nears capacity. Resumed sessions
+    // freeze <= 5 ms and open immediately in parallel.
+    while !tls::has_session(Host::Deepgram) {
+        let (done_cancel, ready_to_open) = {
+            let b = buf.borrow();
+            let cancel = b.cancelled || (b.capture_done && b.captured_chunks < min_chunks);
+            (cancel, b.capture_done || b.near_full())
+        };
+        if done_cancel {
+            return Ok(String::new());
+        }
+        if ready_to_open {
+            break;
+        }
+        Timer::after(Duration::from_millis(30)).await;
+    }
+
+    {
+        let b = buf.borrow();
+        if b.cancelled || (b.capture_done && b.captured_chunks < min_chunks) {
+            return Ok(String::new());
+        }
+    }
+
+    // 3. Open TLS + WebSocket to Deepgram.
+    let start = Instant::now();
+    let (mut conn, mut reader) = with_timeout(OPEN_TIMEOUT, open(stack, buf))
+        .await
+        .unwrap_or_else(|_| {
+            println!("[STT] not open after {} s", OPEN_TIMEOUT.as_secs());
+            Err("Speech service timed out")
+        })?;
+    let open_ms = start.elapsed().as_millis();
+    let resumed = conn.stats().resumed;
+
+    // 4. Stream buffered ADPCM (decoded to 16 kHz PCM), then live 16 kHz PCM until release.
+    let mut source = BufferedSource::new(buf, rx);
+    let r = talk(&mut conn, &mut reader, &mut source, buf, open_ms, resumed).await;
+    conn.close().await;
+    r
+}
+
+async fn open(
+    stack: Stack<'static>,
+    buf: &RefCell<CaptureBuf>,
+) -> Result<(TlsConn<'static>, Reader<MAX_TRANSCRIPT>), &'static str> {
     let mut conn = loop {
-        match tls::connect(stack, Host::Deepgram).await {
+        if buf.borrow().cancelled {
+            return Err("Cancelled");
+        }
+        match tls::connect_for_stt(stack).await {
             Ok(c) => break c,
             // Just after boot: the time sync or the WiFi list may be using the connection.
-            Err(TlsError::Busy | TlsError::ClockNotSet) => Timer::after(Duration::from_millis(200)).await,
+            Err(TlsError::Busy | TlsError::ClockNotSet) => {
+                Timer::after(Duration::from_millis(200)).await;
+            }
             Err(e) => return Err(explain(e)),
         }
     };
@@ -130,6 +185,7 @@ async fn talk<S: PcmSource>(
     conn: &mut TlsConn<'_>,
     reader: &mut Reader<MAX_TRANSCRIPT>,
     source: &mut S,
+    cap: &RefCell<CaptureBuf>,
     open_ms: u64,
     resumed: bool,
 ) -> Result<String<MAX_TRANSCRIPT>, &'static str> {
@@ -167,8 +223,12 @@ async fn talk<S: PcmSource>(
     })
     .await
     .unwrap_or(Err("No answer from speech service"));
+    let (buf_ms, peak_slabs, dropped) = {
+        let b = cap.borrow();
+        (b.buffered_ms(), b.peak_slabs, b.dropped_chunks)
+    };
     println!(
-        "[STT] open={open_ms} ms ({}) audio={} ms answer={} ms text={} B {}",
+        "[STT] open={open_ms} ms ({}) buf={buf_ms} ms ({peak_slabs} slabs, {dropped} drop) audio={} ms answer={} ms text={} B {}",
         if resumed { "resumed" } else { "full" },
         sent / 32,
         stopped.elapsed().as_millis(),

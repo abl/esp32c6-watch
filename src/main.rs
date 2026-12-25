@@ -2493,17 +2493,6 @@ async fn main(_spawner: Spawner) -> ! {
     // [LAT] "Finding your room…" duration: stamped on screen-open, consumed
     // (printed) on the first rendered state frame.
     let mut lights_opened_at: Option<Instant> = None;
-    // #22 press-once PTT: a Voice-screen press that lands before WiFi/DHCP is
-    // ready LATCHES instead of dropping — the capture auto-fires through the
-    // exact same entry path the moment `net.phase.ready()` lands, provided
-    // the finger is still down (release cancels; that's the contract: hold
-    // through "Connecting…"). `voice_latch` stamps the press; `voice_latch_up`
-    // is the 3-read release debounce (authoritative I2C finger count — the
-    // INT pin lies for still fingers, same lesson as the capture monitor).
-    // Bounded by VOICE_LATCH_WINDOW; a released finger cancels within ~300ms,
-    // so the latch can never survive into a dim/AOD/screen-off transition.
-    const VOICE_LATCH_WINDOW: Duration = Duration::from_secs(30);
-    let mut voice_latch: Option<Instant> = None;
     // The push-to-talk page has an answer, to go back to after a press that was only a tap.
     let mut voice_answered = false;
     // The message being sent, and whether the Message app wants WiFi: until something was
@@ -2511,7 +2500,6 @@ async fn main(_spawner: Spawner) -> ! {
     // channel, where it can hear a reply.
     let mut message: Option<alloc::boxed::Box<crate::net::message::Message>> = None;
     let mut message_online = false;
-    let mut voice_latch_up: u8 = 0;
     // #28 sound-level meter: whether the ADC+METER gate are currently armed, and
     // the decaying peak-hold value (dBFS). Only touched while app_state==Sound.
     let mut meter_on = false;
@@ -2937,12 +2925,9 @@ async fn main(_spawner: Spawner) -> ! {
         } else {
             tick
         };
-        // #22 voice-latch cadence override: while an early PTT press waits
-        // for WiFi, tick ≤100ms so the release-cancel debounce (3 reads ≈
-        // 300ms) and the ready→auto-fire hop stay snappy. NET_WAKE already
-        // wakes us the instant the phase flips; this bounds the finger polls.
-        // Latch lifetime is ≤30s (and ≤~300ms once the finger lifts).
-        let tick = if voice_latch.is_some() || message.is_some() {
+        // While a mesh message is queued to broadcast, tick ≤100ms so channel
+        // re-pin and repeat copies stay responsive.
+        let tick = if message.is_some() {
             tick.min(Duration::from_millis(100))
         } else {
             tick
@@ -5623,28 +5608,30 @@ async fn main(_spawner: Spawner) -> ! {
                 if voice_pressed && app_state == AppState::Message {
                     if message.is_some() {
                         voice_pressed = false; // the last one is still going out
-                    } else if !mesh_enabled {
-                        voice_pressed = false;
-                        shell.set_voice_error("Mesh is off - turn it on in Settings");
-                        shell.set_voice_state(4);
-                        shell.request_redraw();
                     } else {
                         message_online = true;
+                        if !mesh_enabled {
+                            mesh_enabled = true;
+                            let _ = crate::net::net_task::send(
+                                crate::net::net_task::NetCmd::Raise(
+                                    crate::net::net_task::Hold::Phy,
+                                ),
+                            );
+                            println!("[MESH] auto-started by Message");
+                            if !watch_cfg.mesh_on {
+                                watch_cfg.mesh_on = true;
+                                cfg_dirty_at = Some(now);
+                            }
+                            shell.set_mesh_enabled(true);
+                        }
                     }
                 }
                 let _ = shell.req.voice_ptt_released.take();
-                // STT needs WiFi associated AND DHCP landed. A press before
-                // that no longer drops (#22 press-once): it LATCHES — the
-                // page already holds Hold::Voice (raised on the
-                // screen-open edge above), so net_task is bringing the link
-                // up; when phase goes ready the latch fires the capture
-                // through the SAME entry below, exactly as if just pressed.
-                let voice_net_ready = net.phase.ready();
                 // What was said, once there is something to answer.
                 #[cfg(feature = "https")]
                 let mut voice_question = None::<alloc::string::String>;
                 #[cfg(all(feature = "https", feature = "debug-console"))]
-                if app_state == AppState::Message || voice_net_ready {
+                if app_state == AppState::Message || net.phase.ready() {
                     let said = critical_section::with(|cs| debug_console::ASK.borrow(cs).borrow_mut().take());
                     match said {
                         Some(text) if app_state == AppState::Message && message.is_none() => {
@@ -5658,173 +5645,222 @@ async fn main(_spawner: Spawner) -> ! {
                         said => voice_question = said.filter(|_| app_state == AppState::Ask),
                     }
                 }
-                if voice_pressed && !voice_net_ready {
-                    voice_latch = Some(now); // re-press refreshes the window
-                    voice_latch_up = 0;
-                    shell.set_voice_state(5); // connecting — keep holding
-                    shell.request_redraw();
-                }
-                // Latch upkeep (armed only, ≤30s, ticks capped at 100ms):
-                // fire when ready + finger still down; cancel on release
-                // (3-read debounce on the authoritative I2C finger count —
-                // the INT pin goes high for still fingers, the same trap the
-                // capture monitor dodges); fail visibly if the window lapses
-                // (the shade's "WiFi failed" card rides the existing
-                // connect_fails>=3 source, deduped — nothing extra posted).
-                let mut voice_latch_fire = false;
-                if let Some(t0) = voice_latch {
-                    if !voice_page {
-                        // Screen closed — Hold::Voice drops on the edge above;
-                        // the latch dies with it.
-                        voice_latch = None;
-                    } else {
-                        let finger_down = matches!(touch.read(), Ok(Some(_)));
-                        if finger_down {
-                            voice_latch_up = 0;
-                        } else {
-                            voice_latch_up = voice_latch_up.saturating_add(1);
-                        }
-                        if voice_net_ready && finger_down {
-                            // A transient I2C miss (finger_down false for a
-                            // tick or two) just defers the fire to the next
-                            // 100ms tick — never a junk 180ms capture.
-                            voice_latch = None;
-                            voice_latch_fire = true;
-                        } else if voice_latch_up >= 3 {
-                            voice_latch = None; // released while waiting → cancel
-                            shell.set_voice_state(0); // back to "Hold to talk"
-                            shell.request_redraw();
-                        } else if now.duration_since(t0) > VOICE_LATCH_WINDOW {
-                            voice_latch = None;
-                            shell.set_voice_error("WiFi failed");
-                            shell.set_voice_state(4);
-                            shell.request_redraw();
-                        }
-                    }
-                }
-                if voice_page
-                    && (voice_pressed || voice_latch_fire)
-                    && voice_net_ready
-                {
+                if voice_page && voice_pressed {
                     use core::sync::atomic::Ordering;
-                    // Mic is the ES7210 (inited at boot + kept alive); just arm the gate.
-                    // Flush stale chunks + reset the live level so the meter starts low.
-                    let rx = MIC_CH.receiver();
-                    let start_mic = || {
-                        while rx.try_receive().is_ok() {}
-                        mic_capture::MIC_LEVEL.store(mic_dsp::DBFS_FLOOR as i32, Ordering::Relaxed);
-                        mic_capture::RECORDING.store(true, Ordering::Relaxed);
-                    };
-                    // Deepgram directly, or the bridge in builds without its key. Deepgram
-                    // connects first and records after (see net/deepgram.rs), so the mic
-                    // starts in the monitor below; the bridge records at once.
-                    #[cfg(feature = "https")]
-                    use crate::net::deepgram::{self, Phase};
-                    #[cfg(feature = "https")]
-                    let phase = core::cell::Cell::new(if deepgram::enabled() {
-                        Phase::Connecting
-                    } else {
-                        Phase::Recording
-                    });
-                    #[cfg(feature = "https")]
-                    let direct = deepgram::enabled();
-                    #[cfg(not(feature = "https"))]
-                    let direct = false;
-                    if !direct {
-                        start_mic();
+                    // Ensure Hold::Voice is raised BEFORE parking this loop (e.g. a second
+                    // Message press after `message_online` went false on the previous send).
+                    if !voice_hold_up
+                        && crate::net::net_task::send(crate::net::net_task::NetCmd::Raise(
+                            crate::net::net_task::Hold::Voice,
+                        ))
+                    {
+                        voice_hold_up = true;
                     }
-                    shell.set_voice_state(if direct { 5 } else { 1 }); // connecting / listening
+                    // Start capturing immediately — even if WiFi or Deepgram TLS isn't up yet.
+                    // Captured audio compresses into ADPCM slabs (~4.25 KB/s) in `cap_buf`
+                    // while the connection opens in the background, then drains and transitions
+                    // seamlessly to live 16 kHz PCM.
+                    let rx = MIC_CH.receiver();
+                    while rx.try_receive().is_ok() {}
+                    mic_capture::MIC_LEVEL.store(mic_dsp::DBFS_FLOOR as i32, Ordering::Relaxed);
+                    // Paint BEFORE starting the mic: a render during capture would starve the
+                    // 48 ms I2S RX DMA ring.
+                    shell.set_voice_state(1); // listening immediately
                     shell.set_voice_level(0.0);
-                    shell.render(&mut display); // paint once (no repaint while recording)
-                    let mut src = mic_capture::MicPcmSource::new(rx);
+                    shell.render(&mut display);
+                    mic_capture::RECORDING.store(true, Ordering::Relaxed);
+
+                    let cap_buf = core::cell::RefCell::new(crate::net::voice_buf::CaptureBuf::new());
+                    // Ignore accidental quick taps (< ~256 ms = 16 chunks) before connecting.
+                    let min_chunks: u32 = if pretend_hold > 0 { 1 } else { 16 };
                     let held_since = Instant::now();
 
-                    // ONE monitor future runs alongside the stream during the hold. It does
-                    // NOT render (see below) — its only jobs are release-detection + peak-track:
-                    //  detect release from the AUTHORITATIVE I2C finger count — NOT the INT pin.
-                    //  The INT is a data-ready PULSE that goes high the moment a still finger
-                    //  stops generating reports, so the old `touch_int.is_high()` fired ~20ms
-                    //  into a hold → 0.3s truncated captures. REG_FINGER_NUM reflects real
-                    //  contact. Debounced (3 no-finger reads ≈ 180ms) vs transient I2C misreads;
-                    //  a ~20s tick cap backstops a stuck finger / I2C error.
-                    // `touch`/`shell`/`display` are borrowed ONLY here; the stream uses
-                    // `stack`/`src` → no aliasing.
+                    // Monitor runs alongside the uploader for the whole hold. Drains `MIC_CH`
+                    // into `cap_buf` every 16 ms while buffering (until the uploader flips
+                    // `streaming_live`), detects release off the authoritative I2C finger
+                    // count (debounced 3 reads ≈ 192 ms), and paints Connecting / Transcribing
+                    // once recording has stopped.
                     let monitor = async {
                         let mut up = 0u8;
                         let mut peak_dbfs = i32::MIN;
-                        let mut ticks: u32 = 0;
+                        let mut sub_ticks: u32 = 0; // 16 ms cadence
                         loop {
-                            #[cfg(feature = "https")]
-                            match phase.get() {
-                                Phase::Over => break, // failed: nothing left to wait for
-                                Phase::Ready => {
-                                    // Paint first: it would starve the running capture.
-                                    shell.set_voice_state(1); // listening
-                                    shell.render(&mut display);
-                                    start_mic();
-                                    phase.set(Phase::Recording);
-                                    ticks = 0;
-                                }
-                                _ => {}
+                            cap_buf.borrow_mut().poll_mic(&rx);
+                            if cap_buf.borrow().over {
+                                break;
                             }
-                            // Track the loudest window (for the "too quiet" heuristic).
-                            // CRITICAL: do NOT render here. Painting the Slint scene blocks
-                            // the single-threaded executor for ~tens of ms, starving the
-                            // audio-capture DMA → ring overruns → the recording came back
-                            // truncated with static/glitch "peaks". LISTENING is painted
-                            // ONCE before the join; the live level bar is sacrificed so the
-                            // capture stays clean and full-length. (A live bar can return
-                            // later once capture runs in its own task, not parked here.)
                             let dbfs = mic_capture::MIC_LEVEL.load(Ordering::Relaxed);
                             if dbfs > peak_dbfs && mic_capture::RECORDING.load(Ordering::Relaxed) {
                                 peak_dbfs = dbfs;
                             }
-                            // Authoritative finger-present via I2C (fingers == 0 ⇒ up).
-                            let finger_down = if pretend_hold > 0 {
-                                held_since.elapsed().as_millis() < u64::from(pretend_hold)
-                            } else {
-                                matches!(touch.read(), Ok(Some(_)))
-                            };
-                            if finger_down {
-                                up = 0;
-                            } else {
-                                up += 1;
-                                if up >= 3 {
-                                    break; // released
+                            // Authoritative finger-present via I2C (fingers == 0 ⇒ up),
+                            // sampled every ~64 ms (4 × 16 ms).
+                            if sub_ticks % 4 == 0 {
+                                let finger_down = if pretend_hold > 0 {
+                                    held_since.elapsed().as_millis() < u64::from(pretend_hold)
+                                } else {
+                                    matches!(touch.read(), Ok(Some(_)))
+                                };
+                                if finger_down {
+                                    up = 0;
+                                } else {
+                                    up += 1;
+                                    if up >= 3 {
+                                        break; // released
+                                    }
                                 }
                             }
-                            ticks += 1;
-                            if ticks > 330 {
+                            sub_ticks += 1;
+                            if sub_ticks > 1250 {
                                 break; // ~20s max-duration cap
                             }
-                            Timer::after(Duration::from_millis(60)).await;
+                            Timer::after(Duration::from_millis(16)).await;
                         }
                         mic_capture::RECORDING.store(false, Ordering::Relaxed);
-                        #[cfg(feature = "https")]
-                        if phase.get() == Phase::Connecting || phase.get() == Phase::Ready {
-                            phase.set(Phase::Cancelled); // let go too early
+                        let (quick_tap, already_over) = {
+                            let mut b = cap_buf.borrow_mut();
+                            b.finish_capture(&rx);
+                            (b.captured_chunks < min_chunks && !b.streaming_live, b.over)
+                        };
+                        if !quick_tap && !already_over {
+                            if !crate::net::net_task::snapshot().phase.ready() {
+                                // Capture is over, so painting is safe; show Connecting…
+                                // until WiFi lands and allow a deliberate tap to cancel.
+                                shell.set_voice_state(5); // connecting
+                                shell.render(&mut display);
+                                let mut tap_down = 0u8;
+                                loop {
+                                    if cap_buf.borrow().over {
+                                        break;
+                                    }
+                                    if crate::net::net_task::snapshot().phase.ready() {
+                                        shell.set_voice_state(2); // transcribing
+                                        shell.render(&mut display);
+                                        break;
+                                    }
+                                    if pretend_hold == 0 {
+                                        if matches!(touch.read(), Ok(Some(_))) {
+                                            tap_down = tap_down.saturating_add(1);
+                                            if tap_down >= 2 {
+                                                cap_buf.borrow_mut().cancelled = true;
+                                                break;
+                                            }
+                                        } else {
+                                            tap_down = 0;
+                                        }
+                                    }
+                                    Timer::after(Duration::from_millis(60)).await;
+                                }
+                            } else {
+                                shell.set_voice_state(2); // transcribing
+                                shell.render(&mut display);
+                            }
                         }
-                        shell.set_voice_state(2); // transcribing (STT round-trip in flight)
-                        shell.render(&mut display); // one render AFTER release (capture done → safe)
                         peak_dbfs
                     };
 
                     #[cfg(feature = "https")]
+                    let direct = crate::net::deepgram::enabled();
+                    #[cfg(not(feature = "https"))]
+                    let direct = false;
+
+                    #[cfg(feature = "https")]
                     let (result, peak_dbfs) = if direct {
                         // On the heap: in this task's future it would cost static RAM.
-                        match crate::net::https::try_pin(deepgram::utterance(stack, &mut src, &phase)) {
+                        match crate::net::https::try_pin(crate::net::deepgram::utterance(
+                            stack,
+                            &cap_buf,
+                            &rx,
+                            min_chunks,
+                        )) {
                             Some(utterance) => join(utterance, monitor).await,
-                            None => (Err("Out of memory - close a game"), 0),
+                            None => {
+                                mic_capture::RECORDING.store(false, Ordering::Relaxed);
+                                (Err("Out of memory - close a game"), i32::MIN)
+                            }
                         }
                     } else {
-                        join(voice_stt::stream_utterance(stack, &mut src), monitor).await
+                        let upload = async {
+                            let wifi_ok = embassy_time::with_timeout(
+                                Duration::from_secs(20),
+                                async {
+                                    loop {
+                                        {
+                                            let b = cap_buf.borrow();
+                                            if b.cancelled
+                                                || (b.capture_done && b.captured_chunks < min_chunks)
+                                            {
+                                                return Ok(false);
+                                            }
+                                        }
+                                        if crate::net::net_task::snapshot().phase.ready() {
+                                            return Ok(true);
+                                        }
+                                        Timer::after(Duration::from_millis(30)).await;
+                                    }
+                                },
+                            )
+                            .await
+                            .unwrap_or(Err("WiFi failed"));
+                            let r = match wifi_ok {
+                                Ok(false) => Ok(heapless::String::new()),
+                                Ok(true) => {
+                                    let mut src =
+                                        crate::net::voice_buf::BufferedSource::new(&cap_buf, &rx);
+                                    voice_stt::stream_utterance(stack, &mut src).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            cap_buf.borrow_mut().over = true;
+                            r
+                        };
+                        join(upload, monitor).await
                     };
                     #[cfg(not(feature = "https"))]
-                    let (result, peak_dbfs) =
-                        join(voice_stt::stream_utterance(stack, &mut src), monitor).await;
+                    let (result, peak_dbfs) = {
+                        let upload = async {
+                            let wifi_ok = embassy_time::with_timeout(
+                                Duration::from_secs(20),
+                                async {
+                                    loop {
+                                        {
+                                            let b = cap_buf.borrow();
+                                            if b.cancelled
+                                                || (b.capture_done && b.captured_chunks < min_chunks)
+                                            {
+                                                return Ok(false);
+                                            }
+                                        }
+                                        if crate::net::net_task::snapshot().phase.ready() {
+                                            return Ok(true);
+                                        }
+                                        Timer::after(Duration::from_millis(30)).await;
+                                    }
+                                },
+                            )
+                            .await
+                            .unwrap_or(Err("WiFi failed"));
+                            let r = match wifi_ok {
+                                Ok(false) => Ok(heapless::String::new()),
+                                Ok(true) => {
+                                    let mut src =
+                                        crate::net::voice_buf::BufferedSource::new(&cap_buf, &rx);
+                                    voice_stt::stream_utterance(stack, &mut src).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            cap_buf.borrow_mut().over = true;
+                            r
+                        };
+                        join(upload, monitor).await
+                    };
 
                     // Ensure the gate is down (belt-and-suspenders).
                     mic_capture::RECORDING.store(false, Ordering::Relaxed);
+                    let (was_cancelled, was_quick_tap) = {
+                        let b = cap_buf.borrow();
+                        (b.cancelled, b.captured_chunks < min_chunks && !b.streaming_live)
+                    };
 
                     // The PTT hold parks this loop for the whole utterance BY
                     // DESIGN (see the budget banner at the loop head) — keep
@@ -5834,8 +5870,12 @@ async fn main(_spawner: Spawner) -> ! {
                     debug_console::arm_exempt();
 
                     match result {
-                        // Let go before it was ready: back to "Hold to talk".
-                        Ok(t) if t.is_empty() && peak_dbfs == i32::MIN => {
+                        // Cancelled by tap while connecting, or accidental quick tap:
+                        // return cleanly to idle / previous answer.
+                        _ if was_cancelled => {
+                            shell.set_voice_state(if voice_answered { 3 } else { 0 });
+                        }
+                        Ok(t) if t.is_empty() && (peak_dbfs == i32::MIN || was_quick_tap) => {
                             shell.set_voice_state(if voice_answered { 3 } else { 0 });
                         }
                         Ok(t) if !t.is_empty() => {
@@ -7290,6 +7330,20 @@ async fn main(_spawner: Spawner) -> ! {
                         let note = false;
                         voice_answered = false;
                         message_online = true;
+                        if target == AppState::Message && !mesh_enabled {
+                            mesh_enabled = true;
+                            let _ = crate::net::net_task::send(
+                                crate::net::net_task::NetCmd::Raise(
+                                    crate::net::net_task::Hold::Phy,
+                                ),
+                            );
+                            println!("[MESH] auto-started by Message");
+                            if !watch_cfg.mesh_on {
+                                watch_cfg.mesh_on = true;
+                                cfg_dirty_at = Some(now);
+                            }
+                            shell.set_mesh_enabled(true);
+                        }
                         shell.open_voice(match target {
                             AppState::Message => 1,
                             _ if note => 2,

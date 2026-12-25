@@ -1078,7 +1078,13 @@ pub async fn net_task(
             // so the gap was fleet-wide. "NTP succeeded" and "should I check
             // for announces" are unrelated questions the old nesting
             // conflated; this check needs only a live stack.
-            if st.ntp_synced && Instant::now() >= st.next_announce {
+            // Defer periodic announce + cloud_sync while Ask/Message holds Voice so
+            // background sync cannot steal the single TLS slot or evict Deepgram's
+            // cached session mid-conversation.
+            if st.ntp_synced
+                && (st.holds & Hold::Voice.bit()) == 0
+                && Instant::now() >= st.next_announce
+            {
                 let batt =
                     crate::peripherals::ble::BATTERY_PERCENT.load(Ordering::Relaxed);
                 crate::net::mqtt_ha::publish_burst(stack, batt).await;

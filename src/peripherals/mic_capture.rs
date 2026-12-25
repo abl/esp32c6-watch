@@ -95,7 +95,7 @@ pub const MIC_CHANNEL_DEPTH: usize = 8;
 pub type MicChunk = Vec<u8, MONO_CHUNK>;
 /// Channel type MC5 allocates as a `static` and passes to the task + source.
 pub type MicChannel = Channel<CriticalSectionRawMutex, MicChunk, MIC_CHANNEL_DEPTH>;
-type MicReceiver = Receiver<'static, CriticalSectionRawMutex, MicChunk, MIC_CHANNEL_DEPTH>;
+pub type MicReceiver = Receiver<'static, CriticalSectionRawMutex, MicChunk, MIC_CHANNEL_DEPTH>;
 
 /// Push-to-talk gate. MC5 sets it true on the Voice-page press (after
 /// `enable_adc`) and false on release; the capture task only pushes while set,
@@ -358,7 +358,7 @@ impl PcmSource for MicPcmSource {
 }
 
 /// Resolves when [`RECORDING`] goes false (polled cheaply).
-async fn recording_cleared() {
+pub async fn recording_cleared() {
     while RECORDING.load(Ordering::Relaxed) {
         Timer::after(Duration::from_millis(10)).await;
     }

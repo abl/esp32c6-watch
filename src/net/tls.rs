@@ -76,6 +76,10 @@ const RX_DOWNLOAD: usize = RX_LEN + TX_AUDIO - TX_LEN;
 /// What must stay free for the UI beside a new connection. Opening a screen took
 /// up to 24 KB of it on the watch, mostly from the main pool.
 const UI_RESERVE: usize = 20 * 1024;
+/// Smaller reserve while the Ask/Message screen is already open and parked in
+/// push-to-talk: no new screen can open, and the buffered audio itself is freed
+/// slab-by-slab as soon as streaming begins.
+pub const STT_RESERVE: usize = 8 * 1024;
 
 /// Slices of elliptic-curve work between returns to the executor, in mbedTLS's
 /// unit. 250 gives the 50 ms freeze above; without it the gateway's is 1 s.
@@ -461,6 +465,12 @@ impl Kept {
     }
 }
 
+/// Whether a fresh saved TLS session is cached for `host` (resumed handshakes
+/// avoid the ~280 ms first-handshake stall and already own their session block).
+pub fn has_session(host: Host) -> bool {
+    Kept::address(host).is_some()
+}
+
 /// Frees the saved sessions, a few KB that otherwise keep games from starting.
 /// The next connection to each host then takes a full handshake.
 ///
@@ -575,14 +585,21 @@ pub struct TlsConn<'a> {
 /// where `StackResources` in `main.rs` has one counted for it: in `net_task`.
 pub async fn connect(stack: Stack<'static>, host: Host) -> Result<TlsConn<'static>, TlsError> {
     let tx = if host == Host::Deepgram { TX_AUDIO } else { TX_LEN };
-    connect_with(stack, host, [RX_LEN, tx]).await
+    connect_with(stack, host, [RX_LEN, tx], UI_RESERVE).await
+}
+
+/// [`connect`] to Deepgram for buffered push-to-talk STT. Uses [`STT_RESERVE`]
+/// because the Ask/Message overlay is already open and parked (no other screen
+/// can open during the call), leaving more heap for buffered speech.
+pub async fn connect_for_stt(stack: Stack<'static>) -> Result<TlsConn<'static>, TlsError> {
+    connect_with(stack, Host::Deepgram, [RX_LEN, TX_AUDIO], STT_RESERVE).await
 }
 
 /// [`connect`] to Deepgram for audio in the other direction: twice the receive buffer,
 /// which is what limits the speed when the round trip is long.
 #[cfg(feature = "tts")]
 pub async fn connect_to_download(stack: Stack<'static>) -> Result<TlsConn<'static>, TlsError> {
-    connect_with(stack, Host::Deepgram, [RX_DOWNLOAD, TX_LEN]).await
+    connect_with(stack, Host::Deepgram, [RX_DOWNLOAD, TX_LEN], UI_RESERVE).await
 }
 
 /// Like [`connect_to_download`], for any [`Host`] (e.g. Cloudflare HTTPS OTA).
@@ -590,13 +607,14 @@ pub async fn connect_to_download_host(
     stack: Stack<'static>,
     host: Host,
 ) -> Result<TlsConn<'static>, TlsError> {
-    connect_with(stack, host, [RX_DOWNLOAD, TX_LEN]).await
+    connect_with(stack, host, [RX_DOWNLOAD, TX_LEN], UI_RESERVE).await
 }
 
 async fn connect_with(
     stack: Stack<'static>,
     host: Host,
     buffers: [usize; 2],
+    reserve: usize,
 ) -> Result<TlsConn<'static>, TlsError> {
     let (Some(library), Some(name)) = (LIBRARY.try_get(), host.name()) else {
         return Err(TlsError::NotConfigured);
@@ -636,7 +654,7 @@ async fn connect_with(
             println!("[TLS] {host:?}: no room, pool free={free} largest={largest}");
             return Err(TlsError::NoMemory);
         };
-        if esp_alloc::HEAP.free() < UI_RESERVE + buffers[0] + buffers[1] {
+        if esp_alloc::HEAP.free() < reserve + buffers[0] + buffers[1] {
             println!("[TLS] {host:?}: too little left for the UI, heap free={}", esp_alloc::HEAP.free());
             return Err(TlsError::NoMemory);
         }

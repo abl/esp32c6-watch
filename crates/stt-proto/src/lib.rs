@@ -13,6 +13,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod adpcm;
 pub mod chat;
 
 use heapless::String;
