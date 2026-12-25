@@ -1,4 +1,4 @@
-import { Theme, WifiNet, StatRow, PageTitle } from "theme.slint";
+import { Theme, Palette, WifiNet, StatRow, PageTitle } from "theme.slint";
 import { OverlaySwallow, BackChevron, IconButton, PressTile, PillButton, Stepper, SliderControl } from "controls.slint";
 import { KeyboardPane } from "keyboard.slint";
 
@@ -157,6 +157,54 @@ component NetworkRow {
     }
 }
 
+// One compact theme swatch on the DISPLAY page: live colors from its own
+// palette, check mark on the active scheme. Tapping sets Theme.scheme for
+// instant preview and calls `pick(idx)` so Rust persists it to flash.
+component ThemeSwatch {
+    in property <int> idx;
+    in property <string> name;
+    callback pick(int);
+
+    property <Palette> q: Theme.palettes[root.idx];
+    property <bool> active: Theme.scheme == root.idx;
+
+    width: 159px;
+    height: 58px;
+
+    Rectangle {
+        border-radius: 14px;
+        background: q.bg;
+        border-width: root.active || ta.pressed ? 2px : 1px;
+        border-color: ta.pressed ? q.accent
+            : (root.active ? Theme.accent : Theme.line);
+
+        Rectangle {
+            x: 14px;
+            y: (parent.height - self.height) / 2;
+            width: 14px; height: 14px; border-radius: 7px;
+            background: q.accent;
+        }
+        Text {
+            x: 36px;
+            y: (parent.height - self.height) / 2;
+            text: root.name;
+            color: q.ink;
+            font-size: 14px;
+            font-weight: 600;
+            letter-spacing: 1px;
+        }
+        if root.active: Text {
+            x: parent.width - self.width - 12px;
+            y: (parent.height - self.height) / 2;
+            text: "\u{2713}";
+            color: Theme.accent;
+            font-size: 16px;
+            font-weight: 700;
+        }
+        ta := TouchArea { clicked => { root.pick(root.idx); } }
+    }
+}
+
 export component SettingsHub {
     // --- hub paging (Rust flips via swipe; dots flip locally) ---
     in-out property <int> page: 0; // 0 SOUND·1 DISPLAY·2 RADIOS·3 NETWORK·4 SYSTEM·5 BUTTONS
@@ -186,6 +234,7 @@ export component SettingsHub {
     // --- DISPLAY ---
     in-out property <float> brightness;
     callback brightness-changed(float);
+    callback theme-changed(int);
 
     // --- RADIOS (persisted state in, existing tap semantics out) ---
     in property <bool> ble-on;
@@ -371,6 +420,20 @@ export component SettingsHub {
                 text: "auto-dims after 8s \u{00b7} AOD after 15s";
                 color: Theme.faint; font-size: Theme.t-caption;
             }
+
+            Text {
+                x: 18px; y: 166px;
+                text: "THEME";
+                color: Theme.dim; font-size: 16px; letter-spacing: 2px;
+            }
+            ThemeSwatch { x: 18px;  y: 196px; idx: 0; name: "MIDNIGHT";
+                pick(i) => { Theme.scheme = i; root.theme-changed(i); } }
+            ThemeSwatch { x: 189px; y: 196px; idx: 1; name: "PAPER";
+                pick(i) => { Theme.scheme = i; root.theme-changed(i); } }
+            ThemeSwatch { x: 18px;  y: 266px; idx: 2; name: "AMBER";
+                pick(i) => { Theme.scheme = i; root.theme-changed(i); } }
+            ThemeSwatch { x: 189px; y: 266px; idx: 3; name: "VIOLET";
+                pick(i) => { Theme.scheme = i; root.theme-changed(i); } }
         }
 
         // --- page 2 · RADIOS ---

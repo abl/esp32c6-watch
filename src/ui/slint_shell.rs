@@ -2787,27 +2787,45 @@ fn build_launcher_pages(slots: usize) -> (Vec<LauncherTile>, Vec<SharedString>) 
     let mut titles: Vec<SharedString> = Vec::new();
     // Audio leads on boards that can speak (has-audio-out — playback). Without
     // it the section holds at most Story, and a launcher that opens onto a
-    // near-empty page reads as breakage — the six games lead instead.
+    // near-empty page reads as breakage — the games lead instead.
     let order = if cfg!(feature = "has-audio-out") {
-        [Section::Audio, Section::Games, Section::System]
+        [Section::Audio, Section::System, Section::Games]
     } else {
         [Section::Games, Section::System, Section::Audio]
     };
+    let mut all_visible: Vec<(usize, &AppDescriptor)> = Vec::new();
     for sec in order {
-        let apps: Vec<(usize, &AppDescriptor)> = REGISTRY
-            .iter()
-            .enumerate()
-            // hardware_present: capability gate (has-imu / has-audio). Rows
-            // stay in REGISTRY so launch indexes never shift — see its doc.
-            .filter(|(_, d)| d.section == sec && d.hardware_present())
-            .collect();
-        for chunk in apps.chunks(slots) {
-            titles.push(SharedString::from(sec.label()));
-            for (i, d) in chunk {
-                tiles.push(tile(*i, d));
+        for (i, d) in REGISTRY.iter().enumerate() {
+            // hardware_present: capability gate (has-audio); enabled:
+            // temporary launcher visibility gate.
+            if d.section == sec && d.hardware_present() && d.enabled() {
+                all_visible.push((i, d));
             }
-            for _ in chunk.len()..slots {
-                tiles.push(LauncherTile::default()); // present:false pad
+        }
+    }
+    if all_visible.len() <= slots {
+        titles.push(SharedString::from("APPS"));
+        for (i, d) in &all_visible {
+            tiles.push(tile(*i, d));
+        }
+        for _ in all_visible.len()..slots {
+            tiles.push(LauncherTile::default()); // present:false pad
+        }
+    } else {
+        for sec in order {
+            let apps: Vec<(usize, &AppDescriptor)> = all_visible
+                .iter()
+                .copied()
+                .filter(|(_, d)| d.section == sec)
+                .collect();
+            for chunk in apps.chunks(slots) {
+                titles.push(SharedString::from(sec.label()));
+                for (i, d) in chunk {
+                    tiles.push(tile(*i, d));
+                }
+                for _ in chunk.len()..slots {
+                    tiles.push(LauncherTile::default()); // present:false pad
+                }
             }
         }
     }

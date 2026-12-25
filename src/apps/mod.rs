@@ -8,7 +8,6 @@ pub mod world_snake;
 pub mod game2048;
 pub mod tetris;
 pub mod flappy;
-pub mod maze;
 pub mod registry;
 // smol #540: the scry station kiosk state machine (station builds only).
 #[cfg(feature = "scry")]
@@ -86,7 +85,6 @@ pub enum AppState {
     Game2048,
     Tetris,
     Flappy,
-    Maze,
     Mp3Player,
     SmartHome,
     Settings,

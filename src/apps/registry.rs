@@ -116,7 +116,6 @@ pub static REGISTRY: &[AppDescriptor] = &[
     AppDescriptor { state: AppState::Game2048,   name: "2048",        icon_id: 2,  accent: 0xf0d000, section: Games,  kind: Framebuffer, flags: AppFlags::SUSPEND }, // idx 2
     AppDescriptor { state: AppState::Tetris,     name: "Tetris",      icon_id: 3,  accent: 0x00d0f0, section: Games,  kind: Framebuffer, flags: AppFlags::SUSPEND }, // idx 3
     AppDescriptor { state: AppState::Flappy,     name: "Flappy Bird", icon_id: 4,  accent: 0xffffff, section: Games,  kind: Framebuffer, flags: AppFlags::SUSPEND }, // idx 4
-    AppDescriptor { state: AppState::Maze,       name: "Maze (Tilt)", icon_id: 5,  accent: 0x8090ff, section: Games,  kind: Framebuffer, flags: AppFlags::SUSPEND }, // idx 5
     // --- SYSTEM Settings hub (v0.9.0: scene-resident overlay, was fb) -------
     AppDescriptor { state: AppState::Settings,   name: "Settings",    icon_id: 6,  accent: 0xc0ffc0, section: System, kind: Overlay,     flags: AppFlags::NONE },    // idx 6
     // --- Overlays -----------------------------------------------------------
@@ -151,7 +150,6 @@ impl AppDescriptor {
     /// beats a dead one, and a shifted one is worst of all.
     pub fn hardware_present(&self) -> bool {
         match self.state {
-            AppState::Maze => cfg!(feature = "has-imu"), // tilt-driven
             // Ask and Message need mic capture (has-audio-in); Sound is playback-only
             // (has-audio-out). The S3 has out but not in yet, so Sound is present
             // there and they are not — the honest per-capability split.
@@ -159,6 +157,22 @@ impl AppDescriptor {
             AppState::Sound => cfg!(feature = "has-audio-out"),
             _ => true,
         }
+    }
+
+    /// True when this app is shown in the launcher. Kept separate from
+    /// [`Self::hardware_present`] so apps can be hidden temporarily without
+    /// deleting rows from [`REGISTRY`] (which would shift launch indices).
+    pub fn enabled(&self) -> bool {
+        !matches!(
+            self.state,
+            AppState::Wled
+                | AppState::Energy
+                | AppState::Lights
+                | AppState::Climate
+                | AppState::Sound
+                | AppState::Theme
+                | AppState::Ping
+        )
     }
 }
 

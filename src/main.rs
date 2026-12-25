@@ -70,7 +70,6 @@ use static_cell::StaticCell;
 
 use crate::apps::flappy::FlappyGame;
 use crate::apps::game2048::Game2048;
-use crate::apps::maze::MazeGame;
 use crate::apps::snake::SnakeGame;
 use crate::apps::tetris::TetrisGame;
 use crate::apps::world_snake::WorldSnakeApp;
@@ -2276,7 +2275,6 @@ async fn main(_spawner: Spawner) -> ! {
     let mut game_2048 = Game2048::new();
     let mut tetris_game = TetrisGame::new();
     let mut flappy_game = FlappyGame::new();
-    let mut maze_game = MazeGame::new();
     let mut accel = (0.0f32, 0.0f32, 0.0f32);
     let mut gyro_data = (0i16, 0i16, 0i16);
     let mut imu_temp: i16 = 250;
@@ -3400,7 +3398,6 @@ async fn main(_spawner: Spawner) -> ! {
         // === IMU gating ===
         let need_imu = screen_state >= 2
             && (gyro_enabled
-                || app_state == AppState::Maze
                 || app_state == AppState::Tetris
                 || app_state == AppState::Flappy
                 || (app_state == AppState::Watchface
@@ -7361,7 +7358,6 @@ async fn main(_spawner: Spawner) -> ! {
                                         AppState::Game2048 => game_2048.setup(),
                                         AppState::Tetris => tetris_game.setup(),
                                         AppState::Flappy => flappy_game.setup(),
-                                        AppState::Maze => maze_game.setup(),
                                         AppState::Settings => {}
                                         _ => {}
                                     }
@@ -7378,7 +7374,6 @@ async fn main(_spawner: Spawner) -> ! {
                                         AppState::WorldSnake => Some(&world_snake),
                                         AppState::Tetris => Some(&tetris_game),
                                         AppState::Flappy => Some(&flappy_game),
-                                        AppState::Maze => Some(&maze_game),
                                         _ => None,
                                     },
                                     _ => None,
@@ -7531,7 +7526,6 @@ async fn main(_spawner: Spawner) -> ! {
                     AppState::Game2048 => &mut game_2048,
                     AppState::Tetris => &mut tetris_game,
                     AppState::Flappy => &mut flappy_game,
-                    AppState::Maze => &mut maze_game,
                     // is_framebuffer(s) already gated this arm; anything else is a
                     // registry/enum mismatch — bail to the watchface.
                     _ => {

@@ -1045,6 +1045,7 @@ export component WatchShell inherits Window {
         vol-mute => { root.volume-mute-tap(); }
         button-cycle(s) => { root.button-cycle(s); }
         brightness-changed(f) => { root.brightness-changed(f); }
+        theme-changed(n) => { root.theme-changed(n); }
         // Radio toggles reuse the chrome dots' callbacks — existing
         // semantics + toasts, one drain in the loop.
         ble-tap => { root.ble-tap(); }
