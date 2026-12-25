@@ -213,11 +213,11 @@ fn days_to_date(days_since_epoch: i32) -> (u32, u32, u32) {
     (y as u32, (m + 1) as u32, (remaining + 1) as u32)
 }
 
-/// US Pacific offset in seconds for a given UTC day (PST8PDT).
+/// US Eastern offset in seconds for a given UTC day (America/New_York, EST5EDT).
 /// DST runs from the second Sunday of March to the first Sunday of November.
 /// The 2:00-local transition hour is ignored — a watch clock being an hour
 /// off for part of one night twice a year is acceptable for v1.
-fn us_pacific_offset_secs(days_since_epoch: i32) -> i64 {
+fn us_eastern_offset_secs(days_since_epoch: i32) -> i64 {
     let (_y, m, d) = days_to_date(days_since_epoch);
     let wd = ((days_since_epoch % 7) + 4) % 7; // 0=Sunday (1970-01-01 was a Thursday)
     let d = d as i32;
@@ -228,9 +228,9 @@ fn us_pacific_offset_secs(days_since_epoch: i32) -> i64 {
         _ => false,
     };
     if dst {
-        -7 * 3600
+        -4 * 3600
     } else {
-        -8 * 3600
+        -5 * 3600
     }
 }
 
@@ -379,13 +379,13 @@ fn rtc_sleep_cal_init(delay: &Delay) -> bool {
     }
 }
 
-/// Convert a Unix timestamp to Pacific local time and write it to the RTC.
+/// Convert a Unix timestamp to US Eastern (America/New_York) local time and write it to the RTC.
 fn set_rtc_from_unix(
     rtc: &mut crate::peripherals::rtc::Pcf85063aRtc<impl embedded_hal::i2c::I2c>,
     unix_secs: u32,
 ) -> (u8, u8, u8) {
     let utc_days = (unix_secs / 86400) as i32;
-    let local_secs = unix_secs as i64 + us_pacific_offset_secs(utc_days);
+    let local_secs = unix_secs as i64 + us_eastern_offset_secs(utc_days);
     let time_of_day = (local_secs.rem_euclid(86400)) as u32;
     let hours = (time_of_day / 3600) as u8;
     let minutes = ((time_of_day % 3600) / 60) as u8;
@@ -3888,7 +3888,7 @@ async fn main(_spawner: Spawner) -> ! {
         // the time is APPLIED here (the socket query ran in net_task).
         if let Some(unix) = crate::net::net_task::take_ntp_unix() {
             let (h, m, s) = set_rtc_from_unix(&mut rtc, unix);
-            println!("[NTP] {h:02}:{m:02}:{s:02} (US Pacific), unix={unix}");
+            println!("[NTP] {h:02}:{m:02}:{s:02} (US Eastern), unix={unix}");
             sync_src = "ntp";
             last_sync = now;
             mesh.set_time_authoritative(unix, now.as_secs());

@@ -65,11 +65,11 @@ const PECKISH_MAX_S: u32 = 3_600; // < 1 h
 const HAPPY_WINDOW_S: u32 = 15;
 
 /// Local night window → the creature sleeps. The fleet derives the hour from
-/// `unix + TZ`; the watch uses fixed PST (no DST) — cosmetic-only (mood is
+/// `unix + TZ`; the watch uses fixed EST (no DST) — cosmetic-only (mood is
 /// holder-computed and carried on the wire, so the fleet always agrees).
 const NIGHT_START_H: u32 = 23;
 const NIGHT_END_H: u32 = 6;
-const TZ_OFFSET_SECONDS: i64 = -8 * 3600;
+const TZ_OFFSET_SECONDS: i64 = -5 * 3600;
 
 // ===========================================================================
 // Wire frame — SMOLv1 FAM. Byte-for-byte the fleet layout (29 B):
