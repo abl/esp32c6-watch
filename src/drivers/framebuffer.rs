@@ -33,9 +33,10 @@ const FB_HEIGHT: usize = HEIGHT / 2;
 // ~51 KB in one piece is the reclaimed pool, and any long-lived allocation the
 // shredded main pool spills into it (a launcher open leaves ~2 KB behind) splits
 // its free space: measured 63,488 B free in reclaimed and still no 51,455 B
-// hole. A ~3.3 KB strip fits into almost any gap, in either pool, for the same
-// total bytes. 16 rows makes the strip index a shift.
-const STRIP_ROWS: usize = 16;
+// hole. 4 rows (820 B per strip on 410x502, same size as `row`) cuts worst-case
+// hole-edge waste 4x vs 16-row strips and lets strips pack into ~1 KB holes in
+// either pool, while keeping the strip index a bit-shift.
+const STRIP_ROWS: usize = 4;
 const N_STRIPS: usize = FB_HEIGHT.div_ceil(STRIP_ROWS);
 
 #[inline(always)]

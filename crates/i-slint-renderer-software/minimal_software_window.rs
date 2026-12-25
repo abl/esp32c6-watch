@@ -74,6 +74,12 @@ impl MinimalSoftwareWindow {
     pub fn set_size(&self, size: impl Into<i_slint_core::api::WindowSize>) {
         self.window.set_size(size);
     }
+
+    /// WATCH FORK (esp32c6-watch): release the software renderer's pooled scene
+    /// buffers while the window is parked (e.g. a framebuffer game owns the panel).
+    pub fn release_scene_pool(&self) {
+        self.renderer.release_scene_pool();
+    }
 }
 
 impl WindowAdapter for MinimalSoftwareWindow {
@@ -142,4 +148,27 @@ fn test_set_size_without_platform() {
     let msw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     msw.set_size(i_slint_core::api::PhysicalSize::new(320, 240));
     assert_eq!(msw.size(), i_slint_core::api::PhysicalSize::new(320, 240));
+}
+
+#[test]
+fn test_release_scene_pool() {
+    let msw = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    {
+        let mut pool = msw.renderer.scene_pool.borrow_mut();
+        pool.items.reserve(256);
+        pool.vectors.textures.reserve(256);
+        pool.vectors.rounded_rectangles.reserve(64);
+        pool.state_stack.reserve(16);
+        pool.publish_capacity();
+    }
+    let (ci, ct, cr, cs) = super::pool_capacities();
+    assert!(ci >= 256 && ct >= 256 && cr >= 64 && cs >= 16);
+
+    msw.release_scene_pool();
+    assert_eq!(super::pool_capacities(), (0, 0, 0, 0));
+    let pool = msw.renderer.scene_pool.borrow();
+    assert_eq!(pool.items.capacity(), 0);
+    assert_eq!(pool.vectors.textures.capacity(), 0);
+    assert_eq!(pool.vectors.rounded_rectangles.capacity(), 0);
+    assert_eq!(pool.state_stack.capacity(), 0);
 }

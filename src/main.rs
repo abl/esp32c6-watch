@@ -7346,6 +7346,8 @@ async fn main(_spawner: Spawner) -> ! {
                         shell.render(&mut display);
                         log_heap("pre-fb pre-drop");
                         shell.suspend_scene();
+                        #[cfg(feature = "https")]
+                        crate::net::tls::release();
                         log_heap("pre-fb post-drop");
                         match Framebuffer::try_new() {
                             Some(f) => {

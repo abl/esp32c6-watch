@@ -522,6 +522,15 @@ impl ShellUi {
         } else {
             self.suspended = true;
         }
+        // Return the renderer's empty pooled scene vectors (up to ~13.5 KB:
+        // items=256 4 KB + textures=256 7.2 KB + rr=64 1.7 KB + state_stack).
+        // After a heavy screen like Settings grows those buffers past 128 at
+        // runtime, they spill into the reclaimed pool and leave <2 KB margin
+        // for the ~52 KB games framebuffer ("RAM busy"). Dropping only the
+        // empty Vecs avoids touching Slint's component tree (#66) and gives
+        // the reclaimed pool back for the game; they regrow cleanly after the
+        // game drops its framebuffer on exit.
+        self.window.release_scene_pool();
     }
 
     /// #75 forensics gate: drop the Slint component tree on game launch instead

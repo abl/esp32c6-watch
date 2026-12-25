@@ -702,6 +702,22 @@ impl SoftwareRenderer {
         self.repaint_buffer_type.get()
     }
 
+    /// WATCH FORK (esp32c6-watch): drop the empty pooled scene vectors while the
+    /// renderer is parked (e.g. a framebuffer game owns the panel).
+    ///
+    /// Between frames the pool is empty (`len == 0`) but retains its high-water
+    /// capacities (up to ~13.5 KB at `items=256, tex=256, rr=64`). Once a heavy
+    /// screen like Settings grows `items`/`textures` to 256 at runtime, those
+    /// 4 KB + 7.2 KB buffers spill into the reclaimed pool and permanently shrink
+    /// it to ~54 KB — leaving <2 KB margin for the ~52 KB games framebuffer.
+    /// Releasing them on suspend gives that RAM back immediately; they regrow
+    /// cleanly on the next render after the framebuffer is dropped.
+    pub fn release_scene_pool(&self) {
+        let mut pool = self.scene_pool.borrow_mut();
+        *pool = ScenePool::default();
+        pool.publish_capacity();
+    }
+
     /// Set how the window need to be rotated in the buffer.
     ///
     /// This is typically used to implement screen rotation in software
