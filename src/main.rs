@@ -1091,8 +1091,12 @@ async fn main(_spawner: Spawner) -> ! {
         }
         core::mem::forget(psram);
     }
-    #[cfg(feature = "board-waveshare-c6")]
+    #[cfg(all(feature = "board-waveshare-c6", not(feature = "story")))]
         esp_alloc::heap_allocator!(size: 186 * 1024);
+    // 1 KB less with `story`: with HTTPS its static RAM put the debug build's stack
+    // gap 112 B under STACK_FLOOR.
+    #[cfg(all(feature = "board-waveshare-c6", feature = "story"))]
+        esp_alloc::heap_allocator!(size: 185 * 1024);
     // C5 FIRST-LINK PLACEHOLDER, not a budget. The C6's 186 KB is a MEASURED
     // C6 number (the #65/#75 bracket); inheriting it on the C5 fails to even
     // LINK — the C5 has less HP SRAM and the first link attempt came up
