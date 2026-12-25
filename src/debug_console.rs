@@ -40,6 +40,8 @@
 //!                          key or the content (feature `https`)
 //!   - `https release`    — free the saved TLS sessions, as a screen that uses
 //!                          HTTPS does when it closes
+//!   - `stt <ms>`         — on the Voice screen: hold the talk button for that long
+//!   - `ask <question>`   — on the Voice screen: as if this had been said
 //!   - `ping` / `help`
 
 use core::cell::RefCell;
@@ -251,9 +253,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 /// in main.rs for the rule + its documented exemptions.
 pub const ARM_BUDGET_US: u32 = 10_000;
 
-/// Worst loop-body duration since the last `perf` read (µs).
 /// `stt <ms>`: a pretend hold of the talk button. 0 = none.
 pub static STT_HOLD_MS: AtomicU32 = AtomicU32::new(0);
+/// `ask <question>`: as if this had been said on the Voice screen.
+#[cfg(feature = "https")]
+pub static ASK: Mutex<RefCell<Option<alloc::string::String>>> = Mutex::new(RefCell::new(None));
+/// Worst loop-body duration since the last `perf` read (µs).
 static ARM_MAX_US: AtomicU32 = AtomicU32::new(0);
 /// Bodies over [`ARM_BUDGET_US`] since the last `perf` read.
 static ARM_OVER_BUDGET: AtomicU32 = AtomicU32::new(0);
@@ -332,7 +337,7 @@ pub async fn debug_console_task(mut usb: UsbSerialJtag<'static, Async>) -> ! {
 }
 
 /// Listed in `help` only where it exists, like `heap`.
-const HELP_HTTPS: &str = if cfg!(feature = "https") { " | https [release]" } else { "" };
+const HELP_HTTPS: &str = if cfg!(feature = "https") { " | stt <ms> | ask <question> | https [release]" } else { "" };
 
 fn handle_line(bytes: &[u8]) {
     let s = match core::str::from_utf8(bytes) {
@@ -547,6 +552,15 @@ fn handle_line(bytes: &[u8]) {
                 println!("[DBGCON] ok stt {ms}");
             }
             _ => println!("[DBGCON] err usage: stt <ms>"),
+        },
+        #[cfg(feature = "https")]
+        "ask" => match s.split_once(' ') {
+            Some((_, question)) => {
+                let question = Some(question.trim().into());
+                critical_section::with(|cs| *ASK.borrow(cs).borrow_mut() = question);
+                println!("[DBGCON] ok ask");
+            }
+            None => println!("[DBGCON] err usage: ask <question>"),
         },
         #[cfg(feature = "https")]
         "https" => {

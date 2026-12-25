@@ -23,6 +23,11 @@ guard, and the weather fetch fix, all below); fold into the next release heading
     and drops audio (esp-hal #6590).
   - **OTA writes use whole-partition grants** checked by `flash-guard::check_partition` (#55).
   - **CYD-C5 main heap 96 -> 90 KB** to keep its stack above the floor. The S3 board is type-checked only.
+- **Ask the watch a question.** On the Voice screen, what you said now goes to a language model, and its
+  answer appears on the screen and is read aloud. Touch the screen to cancel or to stop the voice; a muted
+  watch only shows the answer. Needs `LLM_HOST`, `BIFROST_API_KEY` and, for the voice, `DEEPGRAM_API_KEY`
+  at build time; `LLM_MODEL` picks the model. Each question stands alone: the model is not told the
+  earlier ones. As before, the other watches get the transcript, but not the answer.
 - **Speech to text without the bridge.** Hold-to-talk on the Voice screen now streams straight to Deepgram
   over a secure WebSocket. The screen says "connecting" until it is ready (about 1 s on the first press,
   0.1-0.6 s after that), then "listening". Needs `DEEPGRAM_API_KEY` at build time; without it the bridge

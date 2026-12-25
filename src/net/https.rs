@@ -199,7 +199,7 @@ const KEY: &str = match option_env!("BIFROST_API_KEY") {
 };
 /// `Bearer <key>`, put together at build time: it is in the image anyway, and
 /// this way there is no copy of it in RAM to look after.
-const AUTHORIZATION: &str = {
+pub(super) const AUTHORIZATION: &str = {
     const SCHEME: &[u8] = b"Bearer ";
     const BYTES: [u8; SCHEME.len() + KEY.len()] = {
         let mut out = [0; SCHEME.len() + KEY.len()];
@@ -215,6 +215,11 @@ const AUTHORIZATION: &str = {
         Err(_) => panic!("BIFROST_API_KEY is not UTF-8"),
     }
 };
+
+/// This build has a key for the LLM gateway.
+pub(super) const fn has_key() -> bool {
+    !KEY.is_empty()
+}
 
 /// More than any list of models needs.
 const PROOF_MAX_BODY: usize = 256 * 1024;

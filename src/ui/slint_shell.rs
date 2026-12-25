@@ -1461,7 +1461,8 @@ impl ShellUi {
         ui.set_voice_open(open);
     }
 
-    /// Voice UI state: 0 idle · 1 listening · 2 sending · 3 result · 4 error · 5 connecting.
+    /// Voice UI state: 0 idle · 1 listening · 2 sending · 3 result · 4 error · 5 connecting ·
+    /// 6 waiting for the answer · 7 reading it aloud.
     pub fn set_voice_state(&self, state: i32) {
         let Some(ui) = self.ui.as_ref() else { return; };
         ui.set_voice_state(state);
@@ -1480,6 +1481,12 @@ impl ShellUi {
     pub fn set_voice_transcript(&self, text: &str) {
         let Some(ui) = self.ui.as_ref() else { return; };
         ui.set_voice_transcript(SharedString::from(text));
+    }
+
+    /// The assistant's answer, shown under the transcript in state 3. "" = none.
+    pub fn set_voice_answer(&self, text: &str) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_voice_answer(SharedString::from(text));
     }
 
     /// Error message (shown in state 4; "" → the page's default "No speech").

@@ -173,14 +173,6 @@ impl Block {
         switch(before);
         result
     }
-
-    /// `len` zeroed bytes of this block for our own use.
-    pub fn buffer(&self, len: usize) -> Option<Buffer> {
-        let ptr = self.with(|a| a.alloc(len)).flatten()?;
-        // SAFETY: `alloc` returned `len` bytes that are ours alone.
-        unsafe { ptr.write_bytes(0, len) };
-        Some(Buffer { ptr, len })
-    }
 }
 
 impl Drop for Block {
@@ -203,19 +195,29 @@ impl Drop for Block {
     }
 }
 
-/// Bytes from a [`Block`], given back when dropped. Drop it before the block.
+/// A socket buffer, from the ordinary heap and not from the [`Block`]: once the UI had
+/// drawn a long answer, the pool had no room for both (2.5 KB short, 2026-12-25). It is one
+/// piece and gone with the connection, so it splits nothing.
 pub struct Buffer {
     ptr: NonNull<u8>,
     len: usize,
 }
 
 impl Buffer {
+    /// `len` zeroed bytes. Call it after `Block::open`, so that the block gets its place.
+    pub fn new(len: usize) -> Option<Self> {
+        let layout = Layout::array::<u8>(len).ok().filter(|_| len > 0)?;
+        // SAFETY: the layout's size is not 0.
+        let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })?;
+        Some(Buffer { ptr, len })
+    }
+
     /// The bytes, for a socket that must be `'static`.
     ///
     /// # Safety
     /// Call it once, and drop whatever got the slice before the `Buffer`.
     pub unsafe fn as_static(&mut self) -> &'static mut [u8] {
-        // SAFETY: initialised by `Block::buffer`, and by contract not aliased and
+        // SAFETY: initialised by `new`, and by contract not aliased and
         // not used once `drop` has freed it.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
@@ -223,8 +225,10 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: from `Arena::alloc` in `Block::buffer`; freed only here.
-        unsafe { free(self.ptr) };
+        if let Ok(layout) = Layout::array::<u8>(self.len) {
+            // SAFETY: allocated in `new` with this layout; freed only here.
+            unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), layout) };
+        }
     }
 }
 

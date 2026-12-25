@@ -7,8 +7,8 @@
 //!
 //! ## What a connection costs
 //!
-//! 34-42 KB at the top of the reclaimed pool ([`tls_mem`]) during the handshake,
-//! 14-30 KB after it. The first handshake with Deepgram blocks the executor, and
+//! 28-36 KB at the top of the reclaimed pool ([`tls_mem`]) during the handshake and
+//! less after it, plus 6-10 KB of socket buffers on the ordinary heap. The first handshake with Deepgram blocks the executor, and
 //! with it the UI and audio, for up to 280 ms at a time (an RSA/P-384 step that
 //! cannot be split); the gateway's for up to 50 ms. Later ones resume a saved
 //! session within 6 ms per step, but a server may refuse that at any time, so do
@@ -64,12 +64,14 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const RESET_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Socket buffers, taken from the connection's block.
+/// Socket buffers, on the ordinary heap.
 const RX_LEN: usize = 4096;
 const TX_LEN: usize = 2048;
 /// Deepgram gets live audio, 32 KB/s. What is on its way counts until confirmed, so this
 /// must cover the round trip: 6 KB is 190 ms.
 const TX_AUDIO: usize = 6144;
+/// For [`connect_to_download`]: the same memory, but most of it for receiving.
+const RX_DOWNLOAD: usize = RX_LEN + TX_AUDIO - TX_LEN;
 
 /// What must stay free for the UI beside a new connection. Opening a screen took
 /// up to 24 KB of it on the watch, mostly from the main pool.
@@ -178,12 +180,12 @@ impl Host {
         }
     }
 
-    /// Bytes for one connection, socket buffers included: the measured peak of a
+    /// Bytes for one connection, without the socket buffers: the measured peak of a
     /// full handshake plus about 2 KB.
     const fn connection_len(self) -> usize {
         match self {
-            Host::LlmGateway | Host::WifiList => 34_000,
-            Host::Deepgram => 42_496 + TX_AUDIO - TX_LEN,
+            Host::LlmGateway | Host::WifiList => 27_856,
+            Host::Deepgram => 36_352,
         }
     }
 
@@ -553,6 +555,22 @@ pub struct TlsConn<'a> {
 /// **Sockets:** embassy-net panics when its last socket slot is taken. Call this
 /// where `StackResources` in `main.rs` has one counted for it: in `net_task`.
 pub async fn connect(stack: Stack<'static>, host: Host) -> Result<TlsConn<'static>, TlsError> {
+    let tx = if host == Host::Deepgram { TX_AUDIO } else { TX_LEN };
+    connect_with(stack, host, [RX_LEN, tx]).await
+}
+
+/// [`connect`] to Deepgram for audio in the other direction: twice the receive buffer,
+/// which is what limits the speed when the round trip is long.
+#[cfg(feature = "tts")]
+pub async fn connect_to_download(stack: Stack<'static>) -> Result<TlsConn<'static>, TlsError> {
+    connect_with(stack, Host::Deepgram, [RX_DOWNLOAD, TX_LEN]).await
+}
+
+async fn connect_with(
+    stack: Stack<'static>,
+    host: Host,
+    buffers: [usize; 2],
+) -> Result<TlsConn<'static>, TlsError> {
     let (Some(library), Some(name)) = (LIBRARY.try_get(), host.name()) else {
         return Err(TlsError::NotConfigured);
     };
@@ -586,13 +604,18 @@ pub async fn connect(stack: Stack<'static>, host: Host) -> Result<TlsConn<'stati
             kept.session = None; // too old
             kept.ip = ip;
         }
-        let block = Block::open(Use::Connection, host.connection_len()).ok_or(TlsError::NoMemory)?;
-        if esp_alloc::HEAP.free() < UI_RESERVE {
+        let Some(block) = Block::open(Use::Connection, host.connection_len()) else {
+            let (free, largest) = tls_mem::pool();
+            println!("[TLS] {host:?}: no room, pool free={free} largest={largest}");
+            return Err(TlsError::NoMemory);
+        };
+        if esp_alloc::HEAP.free() < UI_RESERVE + buffers[0] + buffers[1] {
+            println!("[TLS] {host:?}: too little left for the UI, heap free={}", esp_alloc::HEAP.free());
             return Err(TlsError::NoMemory);
         }
 
         let (link, mut stats) =
-            match open(stack, library, host, ip, &block, kept.session.as_ref()).await {
+            match open(stack, library, host, ip, &block, buffers, kept.session.as_ref()).await {
                 Ok(opened) => opened,
                 Err(e) if resume_at.is_some() && e.may_be_the_session() => {
                     println!("[TLS] {host:?}: resuming failed ({e:?}) - full handshake");
@@ -633,14 +656,13 @@ async fn open(
     host: Host,
     ip: IpAddress,
     block: &Block,
+    [rx_len, tx_len]: [usize; 2],
     resume: Option<&SavedSession>,
 ) -> Result<(Link<'static>, Stats), TlsError> {
     // Declared before the session, hence dropped after it.
     let mut buffers = [
-        block.buffer(RX_LEN).ok_or(TlsError::NoMemory)?,
-        block
-            .buffer(if host == Host::Deepgram { TX_AUDIO } else { TX_LEN })
-            .ok_or(TlsError::NoMemory)?,
+        Buffer::new(rx_len).ok_or(TlsError::NoMemory)?,
+        Buffer::new(tx_len).ok_or(TlsError::NoMemory)?,
     ];
     let [rx, tx] = &mut buffers;
     // SAFETY: called once each. The socket gets the slices and goes into the
@@ -741,6 +763,12 @@ fn cause(e: SessionError, block: &Block, flags: u32, largest: usize, lost: TlsEr
 impl TlsConn<'_> {
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+
+    /// Bytes of the largest record received so far. More than 8 KB is fatal.
+    #[cfg(feature = "tts")]
+    pub fn largest_record(&mut self) -> usize {
+        self.link.session.stream().records.largest()
     }
 
     /// Something has arrived, so [`TlsConn::read`] will not wait for long.

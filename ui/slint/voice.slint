@@ -9,8 +9,10 @@ import { OverlaySwallow, BackChevron } from "controls.slint";
 //
 // Interface (for the wiring layer):
 //   in property <int>    voice-state : 0 idle · 1 listening · 2 sending · 3 result · 4 error · 5 connecting
+//                                    6 waiting for the answer · 7 reading it aloud
 //   in property <float>  level       : input level 0..1 (drives the listening pulse)
 //   in property <string> transcript  : recognised text (shown in state 3)
+//   in property <string> answer      : the assistant's answer (states 3 and 7; "" = none)
 //   in property <string> error-text  : message shown in state 4
 //   callback ptt-pressed()  : finger down on the button  → start capture
 //   callback ptt-released() : finger up / cancel          → stop + send
@@ -18,6 +20,7 @@ export component VoicePage {
     in property <int> voice-state: 0;
     in property <float> level: 0.0;
     in property <string> transcript;
+    in property <string> answer;
     in property <string> error-text;
     callback ptt-pressed();
     callback ptt-released();
@@ -101,8 +104,42 @@ export component VoicePage {
         letter-spacing: 2px;
     }
 
+    // question — one line above its answer, or above "thinking"
+    if root.voice-state >= 6 || (root.voice-state == 3 && root.answer != ""): Text {
+        x: 34px;
+        y: 88px;
+        width: parent.width - 68px;
+        horizontal-alignment: center;
+        overflow: elide;
+        text: root.transcript;
+        color: Theme.dim;
+        font-size: 14px;
+    }
+    if root.voice-state == 6: Text {
+        x: (parent.width - self.width) / 2;
+        y: 200px;
+        text: "THINKING...";
+        color: Theme.dim;
+        font-size: 20px;
+        letter-spacing: 2px;
+    }
+    if root.voice-state == 7 || (root.voice-state == 3 && root.answer != ""): Text {
+        x: 24px;
+        y: 112px;
+        width: parent.width - 48px;
+        height: 172px; // down to the button
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+        text: root.answer;
+        color: Theme.ink;
+        font-size: 20px;
+        font-weight: 600;
+    }
+
     // result — the transcript is the hero
-    if root.voice-state == 3: Text {
+    if root.voice-state == 3 && root.answer == "": Text {
         x: 30px;
         y: 120px;
         width: parent.width - 60px;
@@ -150,7 +187,7 @@ export component VoicePage {
         // i.e. it wears the listening look immediately, BEFORE the Rust loop
         // round-trips voice-state to 1. Kills the worst perceived lag on the
         // watch. Hard 1-frame swap (Recipe C on a circle).
-        property <bool> busy: root.voice-state == 2 || root.voice-state == 5;
+        property <bool> busy: root.voice-state == 2 || root.voice-state >= 5;
         property <bool> lit: root.voice-state == 1 || (ptt.pressed && !self.busy);
         border-width: 3px;
         background: self.lit ? Theme.accent
@@ -197,9 +234,11 @@ export component VoicePage {
         y: 452px;
         text: root.voice-state == 1 ? "release to send"
             : (root.voice-state == 2 ? ""
+            : (root.voice-state == 6 ? "tap to cancel"
+            : (root.voice-state == 7 ? "tap to stop"
             : (root.voice-state == 5 ? "keep holding \u{2014} listens when ready"
             : (root.voice-state == 3 ? "hold to talk again"
-            : (root.voice-state == 4 ? "hold to retry" : "press \u{0026} hold"))));
+            : (root.voice-state == 4 ? "hold to retry" : "press \u{0026} hold"))))));
         color: Theme.dim;
         font-size: 14px;
         letter-spacing: 1px;

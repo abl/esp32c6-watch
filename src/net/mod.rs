@@ -23,6 +23,9 @@ pub mod net_task;
 // Speech to text without the bridge (`voice_stt`).
 #[cfg(feature = "https")]
 pub mod deepgram;
+// A question to the language model, and its answer read aloud.
+#[cfg(feature = "https")]
+pub mod ask;
 // The list of WiFi networks kept in the cloud (cloud/wifi-list), and choosing from it.
 #[cfg(feature = "https")]
 pub mod wifi_list;

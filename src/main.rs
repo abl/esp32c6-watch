@@ -2480,6 +2480,9 @@ async fn main(_spawner: Spawner) -> ! {
     // so the latch can never survive into a dim/AOD/screen-off transition.
     const VOICE_LATCH_WINDOW: Duration = Duration::from_secs(30);
     let mut voice_latch: Option<Instant> = None;
+    // The Voice screen has an answer, to go back to after a press that was only a tap.
+    #[cfg(feature = "https")]
+    let mut voice_answered = false;
     let mut voice_latch_up: u8 = 0;
     // #28 sound-level meter: whether the ADC+METER gate are currently armed, and
     // the decaying peak-hold value (dBFS). Only touched while app_state==Sound.
@@ -5526,6 +5529,13 @@ async fn main(_spawner: Spawner) -> ! {
                 // up; when phase goes ready the latch fires the capture
                 // through the SAME entry below, exactly as if just pressed.
                 let voice_net_ready = net.phase.ready();
+                // What was said, once there is something to answer.
+                #[cfg(all(feature = "https", feature = "debug-console"))]
+                let mut voice_question =
+                    critical_section::with(|cs| debug_console::ASK.borrow(cs).borrow_mut().take())
+                        .filter(|_| app_state == AppState::Voice && voice_net_ready);
+                #[cfg(all(feature = "https", not(feature = "debug-console")))]
+                let mut voice_question = None::<alloc::string::String>;
                 if app_state == AppState::Voice && voice_pressed && !voice_net_ready {
                     voice_latch = Some(now); // re-press refreshes the window
                     voice_latch_up = 0;
@@ -5703,9 +5713,20 @@ async fn main(_spawner: Spawner) -> ! {
 
                     match result {
                         // Let go before it was ready: back to "Hold to talk".
-                        Ok(t) if t.is_empty() && peak_dbfs == i32::MIN => shell.set_voice_state(0),
+                        Ok(t) if t.is_empty() && peak_dbfs == i32::MIN => {
+                            #[cfg(feature = "https")]
+                            let state = if voice_answered { 3 } else { 0 };
+                            #[cfg(not(feature = "https"))]
+                            let state = 0;
+                            shell.set_voice_state(state);
+                        }
                         Ok(t) if !t.is_empty() => {
+                            #[cfg(feature = "story")]
+                            let is_question = !story_note_pending;
+                            #[cfg(not(feature = "story"))]
+                            let is_question = true;
                             shell.set_voice_transcript(t.as_str());
+                            shell.set_voice_answer("");
                             shell.set_voice_state(3); // result
                             // #story: the Story screen asked for a director note,
                             // so this transcript is steering the story rather than
@@ -5734,6 +5755,12 @@ async fn main(_spawner: Spawner) -> ! {
                             // dropped frame just means no card, which beats a
                             // retransmit protocol for a convenience feature.
                             mesh.send_say(&mut esp_now, t.as_str()).await;
+                            #[cfg(feature = "https")]
+                            if is_question && crate::net::ask::enabled() {
+                                voice_question = Some(alloc::string::String::from(t.as_str()));
+                            }
+                            #[cfg(not(feature = "https"))]
+                            let _ = is_question;
                         }
                         Ok(_) => {
                             // 200 + empty text: tell the user WHY so they can act. A low
@@ -5752,6 +5779,66 @@ async fn main(_spawner: Spawner) -> ! {
                         }
                     }
                     shell.request_redraw(); // paint the transcript/error promptly
+                }
+
+                // Answer the question, on the screen and aloud (net/ask.rs). Parks this
+                // loop like the hold above, so a finger on the screen ends it.
+                #[cfg(feature = "https")]
+                if let Some(question) = voice_question {
+                    use crate::net::{ask, https::try_pin};
+                    #[cfg(feature = "debug-console")]
+                    debug_console::arm_exempt();
+                    // Twice in a row, because single readings can be false.
+                    let mut touched = false;
+                    let mut tapped = || {
+                        let now = matches!(touch.read(), Ok(Some(_)));
+                        core::mem::replace(&mut touched, now) && now
+                    };
+                    shell.set_voice_transcript(question.as_str());
+                    shell.set_voice_answer("");
+                    voice_answered = false;
+                    shell.set_voice_state(6); // thinking
+                    shell.render(&mut display);
+                    let result = match try_pin(ask::answer(stack, question.as_str(), &mut tapped)) {
+                        Some(answer) => answer.await,
+                        None => Err("Out of memory - close a game"),
+                    };
+                    match result {
+                        Ok(Some(answer)) => {
+                            shell.set_voice_answer(&answer);
+                            voice_answered = true;
+                            #[cfg(feature = "tts")]
+                            if !muted && crate::net::deepgram::enabled() {
+                                shell.set_voice_state(7); // speaking
+                                // Now: nothing may be drawn while it plays.
+                                shell.render(&mut display);
+                                let speech = ask::speak(
+                                    stack,
+                                    &answer,
+                                    &mut amp_en,
+                                    &mut audio_codec,
+                                    &mut tapped,
+                                );
+                                let spoken = match try_pin(speech) {
+                                    Some(speech) => speech.await,
+                                    None => Err("out of memory"),
+                                };
+                                // The answer is on the screen: silence needs no message there.
+                                if let Err(e) = spoken {
+                                    println!("[SAY] failed: {e}");
+                                }
+                            }
+                            shell.set_voice_state(3);
+                        }
+                        Ok(None) => shell.set_voice_state(3), // cancelled: just the question
+                        Err(e) => {
+                            shell.set_voice_error(e);
+                            shell.set_voice_state(4);
+                        }
+                    }
+                    // Listening to it was using the watch: time to read it once more.
+                    last_interaction = Instant::now();
+                    shell.request_redraw();
                 }
 
                 // === Read the newest notification aloud (#read-aloud) ========
@@ -7074,7 +7161,12 @@ async fn main(_spawner: Spawner) -> ! {
                         // or error doesn't linger.
                         shell.set_voice_state(0);
                         shell.set_voice_transcript("");
+                        shell.set_voice_answer("");
                         shell.set_voice_error("");
+                        #[cfg(feature = "https")]
+                        {
+                            voice_answered = false;
+                        }
                         shell.set_voice_open(true);
                         // STT is WiFi-dependent (HTTP to the LAN bridge).
                         // Hold::Voice rises on the app_state==Voice edge above,

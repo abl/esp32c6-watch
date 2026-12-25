@@ -242,6 +242,42 @@ pub fn is_speakable(text: &str) -> bool {
     text.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
+/// Cuts `text` into pieces of at most `max` bytes to be spoken one after the other: at the
+/// end of a sentence if there is one, else at a comma, else between words, else anywhere.
+pub fn pieces(text: &str, max: usize) -> impl Iterator<Item = &str> {
+    let mut rest = text.trim();
+    core::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut cut = rest.len();
+        if cut > max {
+            let mut end = max;
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            // At least one character, whatever `max` is.
+            let end = end.max(rest.chars().next().map_or(1, char::len_utf8));
+            let head = &rest[..end];
+            let last = |marks: &[&str]| marks.iter().filter_map(|m| head.rfind(m)).max().map(|at| at + 1);
+            cut = last(&[". ", "? ", "! "])
+                .or_else(|| last(&[", ", "; ", ": "]))
+                .or_else(|| head.rfind(' ').filter(|&at| at > 0))
+                .unwrap_or(end);
+        }
+        let (piece, after) = rest.split_at(cut);
+        rest = after.trim_start();
+        Some(piece.trim_end())
+    })
+}
+
+/// One byte of mu-law audio (G.711) as a 16-bit sample.
+pub const fn mulaw(byte: u8) -> i16 {
+    let u = !byte;
+    let magnitude = ((((u & 0x0F) as i16) << 3) + 0x84) << ((u >> 4) & 7);
+    if u & 0x80 != 0 { 0x84 - magnitude } else { magnitude - 0x84 }
+}
+
 // ---------------------------------------------------------------------------
 // Request encoding
 // ---------------------------------------------------------------------------

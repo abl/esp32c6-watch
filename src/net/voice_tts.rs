@@ -198,7 +198,7 @@ impl Spoken {
 /// LATER chime and SFX stream semantics on a DMA `Late` (skip the drain, resume)
 /// when a finite clip wants drain-and-abort. A Drop guard makes the pairing
 /// structural rather than something to remember.
-struct StreamGuard;
+pub(super) struct StreamGuard;
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
@@ -364,7 +364,7 @@ pub async fn speak_text_to<I: I2c>(
 }
 
 /// Outcome of feeding one buffer to the speaker.
-enum Pump {
+pub(super) enum Pump {
     Continue,
     Stop(Spoken),
 }
@@ -374,7 +374,7 @@ enum Pump {
 /// `service_amp` runs BEFORE the (awaiting) push so `AMP_READY` is already up
 /// when the feeder stages the very first chunk — otherwise chunk 0 waits out the
 /// `AMP_WAIT_MS` failsafe into a muted DAC.
-async fn pump<I: I2c>(
+pub(super) async fn pump<I: I2c>(
     pcm: &[u8],
     played: &mut usize,
     poll: &mut u8,
@@ -410,7 +410,7 @@ async fn pump<I: I2c>(
 
 impl Spoken {
     /// Re-stamp the byte count once the final total is known.
-    fn with_bytes(self, bytes: usize) -> Spoken {
+    pub(super) fn with_bytes(self, bytes: usize) -> Spoken {
         match self {
             Spoken::Complete { .. } => Spoken::Complete { bytes },
             Spoken::Cancelled { .. } => Spoken::Cancelled { bytes },

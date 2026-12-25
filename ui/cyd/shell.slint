@@ -272,6 +272,7 @@ export component WatchShell inherits Window {
     in property <int> voice-state: 0;
     in property <float> voice-level: 0.0;
     in property <string> voice-transcript;
+    in property <string> voice-answer;
     in property <string> voice-error;
 
     in-out property <bool> story-open: false;
@@ -881,6 +882,7 @@ export component WatchShell inherits Window {
         voice-state: root.voice-state;
         level: root.voice-level;
         transcript: root.voice-transcript;
+        answer: root.voice-answer;
         error-text: root.voice-error;
         ptt-pressed => { root.voice-ptt-pressed(); }
         ptt-released => { root.voice-ptt-released(); }

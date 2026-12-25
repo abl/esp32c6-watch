@@ -18,7 +18,7 @@ use stt_proto::{frame, Error, Reader, BINARY, FRAME_EXTRA, TEXT};
 use super::tls::{self, Host, TlsConn, TlsError};
 use super::voice_stt::{PcmSource, MAX_TRANSCRIPT};
 
-const KEY: &str = match option_env!("DEEPGRAM_API_KEY") {
+pub(super) const KEY: &str = match option_env!("DEEPGRAM_API_KEY") {
     Some(k) => k,
     None => "",
 };

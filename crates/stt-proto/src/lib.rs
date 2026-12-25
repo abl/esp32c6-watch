@@ -13,6 +13,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod chat;
+
 use heapless::String;
 
 pub const TEXT: u8 = 1;
@@ -125,7 +127,7 @@ impl<const N: usize> Reader<N> {
                 }
                 State::Body { left, data, fin } => {
                     if data {
-                        self.json.push(b, &mut self.text);
+                        self.json.push(KEY, b, &mut self.text);
                     }
                     self.body(left - 1, data, fin)
                 }
@@ -174,7 +176,8 @@ impl<const N: usize> Reader<N> {
 
 const KEY: &[u8] = b"\"transcript\":\"";
 
-/// Finds the first `"transcript":"..."` of a message and decodes the string.
+/// Finds the first `"key":"..."` of a message and decodes the string. `key` is given with
+/// its quotes and colon, up to the quote that opens the string.
 enum Json {
     Seek(usize),
     /// `gap`: a space is due before the first character of this phrase.
@@ -191,17 +194,17 @@ impl Json {
         Json::Seek(0)
     }
 
-    fn push<const N: usize>(&mut self, b: u8, out: &mut String<N>) {
+    fn push<const N: usize>(&mut self, key: &[u8], b: u8, out: &mut String<N>) {
         *self = match *self {
-            // Inside other strings a quote is escaped, so KEY cannot appear there.
-            Json::Seek(n) if b == KEY[n] => {
-                if n + 1 == KEY.len() {
+            // Inside other strings a quote is escaped, so `key` cannot appear there.
+            Json::Seek(n) if b == key[n] => {
+                if n + 1 == key.len() {
                     Json::Text { utf8: 0, more: 0, gap: !out.is_empty() }
                 } else {
                     Json::Seek(n + 1)
                 }
             }
-            Json::Seek(_) => Json::Seek((b == KEY[0]) as usize),
+            Json::Seek(_) => Json::Seek((b == key[0]) as usize),
             Json::Text { utf8, more, gap } if more > 0 => {
                 let utf8 = utf8 << 6 | (b & 0x3F) as u32;
                 if more > 1 { Json::Text { utf8, more: more - 1, gap } } else { put(char::from_u32(utf8), gap, out) }
