@@ -99,16 +99,17 @@ pub enum Use {
     Connection,
     GatewaySession,
     DeepgramSession,
+    WifiListSession,
 }
 
 struct State {
-    arenas: [Option<Arena>; 3],
+    arenas: [Option<Arena>; 4],
     /// Whose block mbedTLS allocates from now.
     current: Use,
 }
 
 static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCell::new(State {
-    arenas: [const { None }; 3],
+    arenas: [const { None }; 4],
     current: Use::Connection,
 }));
 

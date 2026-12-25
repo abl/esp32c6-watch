@@ -23,6 +23,11 @@ guard, and the weather fetch fix, all below); fold into the next release heading
     and drops audio (esp-hal #6590).
   - **OTA writes use whole-partition grants** checked by `flash-guard::check_partition` (#55).
   - **CYD-C5 main heap 96 -> 90 KB** to keep its stack above the floor. The S3 board is type-checked only.
+- **WiFi networks from the cloud.** The watch fetches a list of networks over HTTPS at every time sync,
+  saves it, and joins the strongest one when its own saved network is missing or refuses it. The list is
+  edited on a web page behind Cloudflare Access (`cloud/wifi-list`). Open networks now join as well.
+- **HTTPS client** (`https` feature, on for the C6 watch): TLS 1.2 with full certificate checks and one
+  connection at a time. Try it with `https` on the debug console. Building needs clang, cmake and ninja.
 - **Weather fetch no longer fails on every boot** (`[WX] failed: tcp read`). The network stack was
   seeded with a constant, so every boot reused the same TCP source ports and ran into the previous
   boot's dead connection. The seed now comes from the hardware RNG.

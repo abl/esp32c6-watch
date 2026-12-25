@@ -792,6 +792,7 @@ pub async fn net_task(
     mut controller: WifiController<'static>,
     stack: Stack<'static>,
     flash: &'static crate::FlashMutex,
+    #[cfg_attr(not(feature = "https"), allow(unused_variables))] config_at: Option<u32>,
     ssid: SsidBuf,
     pass: PassBuf,
     boot_connect: bool,
@@ -936,7 +937,7 @@ pub async fn net_task(
                 }
                 st.backoff_until = None;
             }
-            attempt_connect(&mut controller, &mut st, stack).await;
+            attempt_connect(&mut controller, &mut st, stack, flash, config_at).await;
             continue;
         }
         if !st.assoc_want() && st.connected {
@@ -1005,7 +1006,7 @@ pub async fn net_task(
             // failed boot burst still syncs the clock), not just under the
             // Burst hold; completion drops Burst+User either way.
             if !st.ntp_synced && Instant::now() >= st.next_ntp {
-                run_burst(stack, &mut st).await;
+                run_burst(stack, flash, config_at, &mut st).await;
                 continue;
             }
             // After the burst, which brings the time that certificates are checked
@@ -1176,7 +1177,12 @@ fn set_sta_config(
     };
     let mut cfg = StationConfig::default()
         .with_ssid(ssid_v)
-        .with_authentication(esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal(pass_v));
+        .with_authentication(if pass.is_empty() {
+            // WPA2 with an empty password never joins an open network.
+            esp_radio::wifi::AuthenticationMethodConfig::Open
+        } else {
+            esp_radio::wifi::AuthenticationMethodConfig::Wpa2Personal(pass_v)
+        });
     if all_channels {
         // Widest net: full scan, driver picks the strongest. No channel hint —
         // the two are contradictory (a hint narrows what an all-channel scan
@@ -1274,6 +1280,8 @@ async fn attempt_connect(
     controller: &mut WifiController<'static>,
     st: &mut St,
     stack: Stack<'static>,
+    #[cfg_attr(not(feature = "https"), allow(unused_variables))] flash: &'static crate::FlashMutex,
+    #[cfg_attr(not(feature = "https"), allow(unused_variables))] config_at: Option<u32>,
 ) {
     // Claim the radio for the WHOLE attempt — candidate scan, config apply and
     // handshake — not just the handshake. `connecting` is what clears
@@ -1304,6 +1312,23 @@ async fn attempt_connect(
                 st.hint_fails = 0;
             }
             _ => {}
+        }
+    }
+    // The current network is out of reach, or keeps refusing us: use the strongest
+    // one on the saved list. That can be the same network with a newer password.
+    #[cfg(feature = "https")]
+    if st.consec_fails > 0 {
+        if let Some(at) = config_at {
+            if let Some((ssid, pass, ch)) = crate::net::wifi_list::pick(controller, flash, at).await {
+                if (&st.ssid, &st.pass) != (&ssid, &pass) {
+                    println!("[WIFI] switching to {:?} from the saved list (ch{ch})", ssid.as_str());
+                    st.ssid = ssid;
+                    st.pass = pass;
+                    st.prefer_ch = Some(ch);
+                    st.hint_fails = 0;
+                    st.force_ssid_only = false;
+                }
+            }
         }
     }
     if !st.force_ssid_only && st.prefer_ch.is_none() {
@@ -1711,7 +1736,13 @@ const ANNOUNCE_PERIOD: Duration = Duration::from_secs(300);
 /// burst, and the weather fetch — all in one WiFi window, exactly the old
 /// inline sequence. Completing it releases the Burst AND User holds (the old
 /// `wifi_on_request = false` auto-off); an NTP miss retries in 10 s.
-async fn run_burst(stack: Stack<'static>, st: &mut St) {
+#[cfg_attr(not(feature = "https"), allow(unused_variables))]
+async fn run_burst(
+    stack: Stack<'static>,
+    flash: &'static crate::FlashMutex,
+    config_at: Option<u32>,
+    st: &mut St,
+) {
     match ntp_query(stack).await {
         Ok(unix) => {
             st.ntp_synced = true;
@@ -1728,6 +1759,10 @@ async fn run_burst(stack: Stack<'static>, st: &mut St) {
             // Weather in the same window (bounded at 8 s; logs and moves on).
             if let Some(wx) = crate::net::weather::fetch(stack).await {
                 post_weather((wx.temp_f, wx.code));
+            }
+            #[cfg(feature = "https")]
+            if let Some(at) = config_at {
+                crate::net::wifi_list::update(stack, flash, at).await;
             }
             st.holds &= !(Hold::Burst.bit() | Hold::User.bit());
             println!("[NET] burst complete - wifi intent released");

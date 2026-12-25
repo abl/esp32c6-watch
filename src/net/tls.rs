@@ -123,6 +123,14 @@ const LLM_HOST_C: &CStr = match CStr::from_bytes_with_nul(&with_nul::<{ LLM_HOST
     Ok(name) => name,
     Err(_) => panic!("LLM_HOST contains a NUL"),
 };
+const WIFI_LIST_HOST: &str = match option_env!("WIFI_LIST_HOST") {
+    Some(name) => name,
+    None => "",
+};
+const WIFI_LIST_HOST_C: &CStr = match CStr::from_bytes_with_nul(&with_nul::<{ WIFI_LIST_HOST.len() + 1 }>(WIFI_LIST_HOST)) {
+    Ok(name) => name,
+    Err(_) => panic!("WIFI_LIST_HOST contains a NUL"),
+};
 
 /// The servers this firmware talks to. A closed list, so that no code can send an
 /// API key to a server of someone else's choosing.
@@ -132,6 +140,8 @@ pub enum Host {
     LlmGateway,
     #[allow(dead_code)] // first used by the voice screen's speech recognition
     Deepgram,
+    /// The WiFi list, `WIFI_LIST_HOST` at build time (`cloud/wifi-list`).
+    WifiList,
 }
 
 impl Host {
@@ -145,6 +155,8 @@ impl Host {
             Host::LlmGateway if LLM_HOST.is_empty() => None,
             Host::LlmGateway => Some(LLM_HOST_C),
             Host::Deepgram => Some(c"api.deepgram.com"),
+            Host::WifiList if WIFI_LIST_HOST.is_empty() => None,
+            Host::WifiList => Some(WIFI_LIST_HOST_C),
         }
     }
 
@@ -157,6 +169,9 @@ impl Host {
             Host::LlmGateway => include_bytes!("certs/isrg_root_x2.der"),
             // ISRG Root X1, valid until 2035-06-04
             Host::Deepgram => include_bytes!("certs/isrg_root_x1.der"),
+            // GTS Root R4, valid until 2036-06-22. Cloudflare may switch to another
+            // authority: fetching then stops, and the saved list stays in use.
+            Host::WifiList => include_bytes!("certs/gts_root_r4.der"),
         }
     }
 
@@ -164,7 +179,7 @@ impl Host {
     /// full handshake plus about 2 KB.
     const fn connection_len(self) -> usize {
         match self {
-            Host::LlmGateway => 34_000,
+            Host::LlmGateway | Host::WifiList => 34_000,
             Host::Deepgram => 42_496,
         }
     }
@@ -174,7 +189,7 @@ impl Host {
     /// handshake is a full one.
     const fn session_len(self) -> usize {
         match self {
-            Host::LlmGateway => 2_816,
+            Host::LlmGateway | Host::WifiList => 2_816,
             Host::Deepgram => 4_352,
         }
     }
@@ -183,13 +198,14 @@ impl Host {
         match self {
             Host::LlmGateway => Use::GatewaySession,
             Host::Deepgram => Use::DeepgramSession,
+            Host::WifiList => Use::WifiListSession,
         }
     }
 
     /// How long after saving it a session is still offered.
     const fn session_life(self) -> Duration {
         match self {
-            Host::LlmGateway => GATEWAY_SESSION_LIFE,
+            Host::LlmGateway | Host::WifiList => GATEWAY_SESSION_LIFE,
             Host::Deepgram => DEEPGRAM_SESSION_LIFE,
         }
     }
@@ -387,8 +403,8 @@ unsafe impl Send for Kept {}
 
 /// One per host. While a connection is being made, its entry is empty and
 /// [`connect`] owns the session, so [`release`] cannot free it under mbedTLS.
-static KEPT: Mutex<CriticalSectionRawMutex, RefCell<[Option<Kept>; 2]>> =
-    Mutex::new(RefCell::new([const { None }; 2]));
+static KEPT: Mutex<CriticalSectionRawMutex, RefCell<[Option<Kept>; 3]>> =
+    Mutex::new(RefCell::new([const { None }; 3]));
 
 /// How often [`release`] was called: tells a handshake that was under way then
 /// not to leave a session behind.
@@ -637,7 +653,12 @@ async fn open(
             ca_chain: Some(root),
             server_name: host.c_name(),
             // The only curve with hardware behind it, and both servers take it.
-            key_exchange_groups: Some(&[TlsGroup::Secp256r1]),
+            // In TLS 1.2 this list also limits the server certificate's own key, and
+            // Cloudflare sends a P-384 one. The key exchange still uses P-256.
+            key_exchange_groups: Some(match host {
+                Host::WifiList => &[TlsGroup::Secp256r1, TlsGroup::Secp384r1],
+                _ => &[TlsGroup::Secp256r1],
+            }),
             // 1.3 is always compiled in, but has no restartable curve arithmetic.
             max_version: Some(TlsVersion::Tls1_2),
             // Authentication mode `Required` is the default.

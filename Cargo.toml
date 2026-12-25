@@ -116,7 +116,7 @@ mesh-ota = []
 # - ecp-restartable cuts the gateway's 1 s UI freeze to 50 ms. TLS 1.2 only.
 # - hook-wall-clock turns certificate DATE checks on. Without it they are skipped.
 https = [
-    "dep:mbedtls-rs", "dep:mbedtls-rs-sys-esp", "dep:rand_core", "dep:tls-core", "dep:https-proto",
+    "dep:mbedtls-rs", "dep:mbedtls-rs-sys-esp", "dep:rand_core", "dep:tls-core", "dep:https-proto", "dep:wifi-list",
     "mbedtls-rs/tls-sni", "mbedtls-rs/kex-ecdhe-rsa",
     "mbedtls-rs/ssl-in-content-len-8192", "mbedtls-rs/ssl-out-content-len-2048",
     "mbedtls-rs/alg-rsa", "mbedtls-rs/alg-rsa-pss", "mbedtls-rs/alg-sha512",
@@ -414,6 +414,7 @@ rand_core = { version = "0.10", default-features = false, optional = true }
 # and calendar dates.
 tls-core = { path = "crates/tls-core", optional = true }
 https-proto = { path = "crates/https-proto", optional = true }
+wifi-list = { path = "crates/wifi-list", optional = true }
 
 # Slint UI toolkit (no_std MCU backend, software renderer) — used by the
 # `slint-demo` binary only.

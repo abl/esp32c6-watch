@@ -2175,6 +2175,7 @@ async fn main(_spawner: Spawner) -> ! {
             wifi_controller,
             stack,
             flash,
+            config_offset,
             watch_cfg.ssid.clone(),
             watch_cfg.pass.clone(),
             wifi_has_creds && !watch_cfg.wifi_off,

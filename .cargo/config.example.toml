@@ -23,3 +23,5 @@ target = "riscv32imac-unknown-none-elf"
 #   LLM_HOST="llm.example.com"
 #   BIFROST_API_KEY="your-gateway-key"
 # Keys end up readable in the firmware image. Never share an ELF or .bin built with them.
+#   WIFI_LIST_HOST="..."    # cloud/wifi-list; leave both out to use only the saved network
+#   WIFI_LIST_TOKEN="..."

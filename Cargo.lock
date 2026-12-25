@@ -2552,6 +2552,7 @@ dependencies = [
  "trouble-host",
  "tts-proto",
  "u8g2-fonts",
+ "wifi-list",
  "wled-wizmote",
 ]
 
@@ -7467,6 +7468,13 @@ dependencies = [
  "home",
  "once_cell",
  "rustix 0.38.44",
+]
+
+[[package]]
+name = "wifi-list"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.3",
 ]
 
 [[package]]
