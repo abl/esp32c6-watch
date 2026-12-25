@@ -26,14 +26,16 @@
 # ==========================================================================
 #
 # Usage:
-#   tools/preflight.sh                       # everything (host tests + 4 combos)
-#   tools/preflight.sh --skip-tests          # link combos only
-#   tools/preflight.sh --tests-only          # host crates only (fast)
+#   tools/preflight.sh                       # everything (host tests + 5 distinct link combos)
+#   tools/preflight.sh --fast                # host tests + check all 5 combos + link default & story,debug-console
+#   tools/preflight.sh --check-only          # host tests + cargo check all 5 combos (skips ELF budgets)
+#   tools/preflight.sh --skip-tests          # link/check combos only
+#   tools/preflight.sh --tests-only          # host crates + board-consts audit only (fast)
 #   tools/preflight.sh --only tts            # ONE combo ("default" for no features)
 #   tools/preflight.sh --builder fambuild    # build on familiar, measure locally
 #
 # `--only` exists for CI: each combo is a full fat-LTO link (firmware.yml allows
-# 30 min for ONE), so running four sequentially would blow any sane timeout.
+# 30 min for ONE), so running them sequentially would blow any sane timeout.
 # CI fans them out as a matrix, one combo per job, and they run in parallel.
 #
 # Exit codes: 0 all gates pass · 1 a gate failed · 2 usage/environment problem.
@@ -58,15 +60,17 @@ TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 if [[ ! -f .cargo/config.toml ]]; then
   echo "preflight: no .cargo/config.toml in this checkout — it is gitignored and" >&2
   echo "does NOT follow git worktrees/clones. Without it cargo targets the HOST" >&2
-  echo "(bogus esp-sync errors + host-only Cargo.lock poisoning). Copy it from" >&2
-  echo "the main checkout (~/Projects/esp32c6-watch/.cargo/config.toml) or run" >&2
-  echo "from the main checkout. NEVER commit it (credentials)." >&2
+  echo "(bogus esp-sync errors + host-only Cargo.lock poisoning). Run" >&2
+  echo "tools/worktree-setup.sh (or copy .cargo/config.toml from the main checkout" >&2
+  echo "~/Projects/esp32c6-watch/.cargo/config.toml). NEVER commit it (credentials)." >&2
   exit 2
 fi
 
 BUILDER=cargo
 SKIP_TESTS=0
 TESTS_ONLY=0
+CHECK_ONLY=0
+FAST=0
 ONLY=
 TRIPLE=riscv32imac-unknown-none-elf
 BIN=esp32c6-watch
@@ -76,11 +80,18 @@ while [[ $# -gt 0 ]]; do
     --builder) BUILDER="$2"; shift 2 ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
     --tests-only) TESTS_ONLY=1; shift ;;
+    --check-only) CHECK_ONLY=1; shift ;;
+    --fast) FAST=1; shift ;;
     --only) ONLY="$2"; shift 2 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set /p' "$0" | sed '$d'; exit 0 ;;
     *) echo "preflight: unknown arg $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ $(( TESTS_ONLY + CHECK_ONLY + FAST )) -gt 1 ]]; then
+  echo "preflight: --tests-only, --check-only, and --fast are mutually exclusive" >&2
+  exit 2
+fi
 
 FAILURES=()
 note()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -89,16 +100,19 @@ fail()  { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; FAILURES+=("$1"); }
 info()  { printf '        %s\n' "$*"; }
 
 # --- tool discovery --------------------------------------------------------
-# Prefer the toolchain's llvm-nm/llvm-readelf when present; system binutils
-# reads these ELFs fine too.
-NM=$(command -v llvm-nm || command -v nm) || { echo "preflight: need nm" >&2; exit 2; }
-RE=$(command -v llvm-readelf || command -v readelf) || { echo "preflight: need readelf" >&2; exit 2; }
 CARGO=$(command -v cargo || echo "$HOME/.cargo/bin/cargo")
 # The ELF budget parsers need `strtonum`, a GNU awk extension. BSD awk (macOS)
-# lacks it, so prefer gawk and refuse to run without a capable awk.
+# lacks it, so prefer gawk and refuse to run ELF budget checks without it.
 AWK=$(command -v gawk || command -v awk) || { echo "preflight: need awk" >&2; exit 2; }
-# Only the link/budget path parses ELFs; a mawk-only box can still --tests-only.
-if [[ $TESTS_ONLY -eq 0 ]]; then
+# Only the link/budget path parses ELFs; --tests-only and --check-only work
+# without nm/readelf or gawk's strtonum.
+NM=
+RE=
+if [[ $TESTS_ONLY -eq 0 && $CHECK_ONLY -eq 0 ]]; then
+  # Prefer the toolchain's llvm-nm/llvm-readelf when present; system binutils
+  # reads these ELFs fine too.
+  NM=$(command -v llvm-nm || command -v nm) || { echo "preflight: need nm" >&2; exit 2; }
+  RE=$(command -v llvm-readelf || command -v readelf) || { echo "preflight: need readelf" >&2; exit 2; }
   "$AWK" 'BEGIN { exit !(strtonum("0x10") == 16) }' 2>/dev/null \
     || { echo "preflight: $AWK lacks strtonum — install GNU awk (macOS: brew install gawk)" >&2; exit 2; }
 fi
@@ -197,47 +211,163 @@ measure() {
 # defaults the target to riscv and a bare `cargo test` then fails with "can't
 # find crate for `test`". Both messages point away from the real cause.
 if [[ $SKIP_TESTS -eq 0 ]]; then
-  note "host crate tests (-p, host target — see the comment above)"
-  # Discover crates instead of hardcoding, so a new one is covered on day one.
-  # Portable discovery (bash 3.2 safe, no GNU find/mapfile): `find -printf` made
-  # this list EMPTY on macOS — every run then "passed" with 0 host tests.
+  note "host crate tests (batched -p, host target — see the comment above)"
+  # Discover pure-logic host crates instead of hardcoding, so a new one is
+  # covered on day one. Portable discovery (bash 3.2 safe, no GNU find/mapfile):
+  # `find -printf` made this list EMPTY on macOS — every run then "passed" with
+  # 0 host tests.
   CRATES=()
   for m in crates/*/Cargo.toml; do
     [[ -f $m ]] || continue
     d=${m%/Cargo.toml}
-    CRATES+=("${d##*/}")
+    c=${d##*/}
+    # Exclude non-pure-logic crates from host tests:
+    # - i-slint-renderer-software: vendored Slint renderer fork, excluded from workspace.
+    # - watch-ui: Slint UI crate (compiled for the MCU target via slint-build, not pure host logic).
+    [[ "$c" == "i-slint-renderer-software" || "$c" == "watch-ui" ]] && continue
+    CRATES+=("$c")
   done
   TOTAL=0
-  for c in ${CRATES[@]+"${CRATES[@]}"}; do
-    # The vendored Slint renderer fork is excluded from the workspace.
-    [[ "$c" == "i-slint-renderer-software" ]] && continue
-    out=$("$CARGO" test -p "$c" --target "$HOST_TARGET" 2>&1)
+  if [[ ${#CRATES[@]} -eq 0 ]]; then
+    fail "host tests: discovered 0 pure-logic crates under crates/"
+  else
+    pkg_args=()
+    for c in "${CRATES[@]}"; do
+      pkg_args+=(-p "$c")
+    done
+    # Single cargo invocation compiles and links all host crates in parallel
+    # (one cargo startup + shared dep graph) instead of N sequential runs.
+    # --no-fail-fast ensures one failing crate does not hide other failures.
+    out=$("$CARGO" test --target "$HOST_TARGET" --no-fail-fast "${pkg_args[@]}" 2>&1)
     rc=$?
-    if grep -qE '^error' <<<"$out"; then
-      fail "$c: build/test error"
-      grep -E '^error' <<<"$out" | head -3 | sed 's/^/        /'
-      continue
-    fi
-    # `test result: ok. 12 passed; 0 failed; ...` -> $4=passed, $6=failed
-    n=$(grep -E '^test result' <<<"$out" \
-        | awk -F'[ ;]+' '{p+=$4; f+=$6} END{print p+0"/"p+f}')
-    np=${n%%/*}
-    [[ $np =~ ^[0-9]+$ ]] || np=0
-    nres=$(grep -c '^test result' <<<"$out")
-    if grep -qE '^test result: FAILED' <<<"$out"; then
-      fail "$c: tests failed ($n)"
-    elif [[ $rc -ne 0 ]]; then
-      fail "$c: cargo test exited $rc ($n)"
-    elif [[ $nres -eq 0 ]]; then
-      fail "$c: no 'test result' lines in cargo output"
-    elif [[ $np -eq 0 ]]; then
-      fail "$c: ran 0 tests ($n)"
+    has_results=0
+    grep -q '^test result:' <<<"$out" && has_results=1
+
+    if [[ $has_results -eq 0 ]]; then
+      fail "host tests: build/test error (exit $rc, no 'test result' lines)"
+      grep -E '^error' <<<"$out" | head -8 | sed 's/^/        /'
     else
-      pass "$c: $n"
-      TOTAL=$(( TOTAL + np ))
+      # Attribute every `test result:` line back to its crate using Cargo's
+      # `Running ... (<path>)` and `Doc-tests <ident>` headers. POSIX-awk only
+      # (works on macOS BSD awk, mawk, and gawk) and bash 3.2 safe (no assoc arrays).
+      crates_str="${CRATES[*]}"
+      summary=$("$AWK" -v crates="$crates_str" '
+        BEGIN {
+          n = split(crates, list, " ")
+          for (i = 1; i <= n; i++) {
+            c = list[i]
+            known[c] = 1
+            u = c
+            gsub(/-/, "_", u)
+            by_ident[u] = c
+          }
+          cur = ""
+          last_crate = ""
+        }
+        /^[[:space:]]*Running / {
+          cur = ""
+          p = $0
+          if (index(p, "(") > 0) {
+            sub(/^[^(]*\(/, "", p)
+            sub(/\)[[:space:]]*$/, "", p)
+            # Cargo 1.100+ build-dir layout: .../build/<crate>/<hash>/out/<bin>-<hash>
+            if (p ~ /\/build\/[^\/]+\/[^\/]+\/out\//) {
+              cand = p
+              sub(/^.*\/build\//, "", cand)
+              sub(/\/.*$/, "", cand)
+              if (cand in known) cur = cand
+            }
+            # Classic Cargo deps/ layout: .../deps/<crate_ident>-<hexhash>
+            if (cur == "") {
+              if (last_crate != "" && $0 ~ /^[[:space:]]*Running tests\//) {
+                cur = last_crate
+              } else {
+                base = p
+                sub(/^.*\//, "", base)
+                sub(/-[0-9a-fA-F]+$/, "", base)
+                if (base in by_ident) {
+                  cur = by_ident[base]
+                } else if (base in known) {
+                  cur = base
+                }
+              }
+            }
+          }
+          if (cur != "") last_crate = cur
+          next
+        }
+        /^[[:space:]]*Doc-tests / {
+          ident = $2
+          if (ident in by_ident) {
+            cur = by_ident[ident]
+          } else if (ident in known) {
+            cur = ident
+          } else {
+            cur = ""
+          }
+          if (cur != "") last_crate = cur
+          next
+        }
+        /^test result:/ {
+          # `test result: ok. 12 passed; 0 failed; ...` -> f[4]=passed, f[6]=failed
+          split($0, f, /[ ;]+/)
+          key = (cur != "") ? cur : "__unknown__"
+          passed[key] += f[4] + 0
+          failed[key] += f[6] + 0
+          nres[key] += 1
+          if ($0 ~ /^test result: FAILED/) any_fail[key] = 1
+          next
+        }
+        END {
+          for (i = 1; i <= n; i++) {
+            c = list[i]
+            printf "%s %d %d %d %d\n", c, passed[c]+0, failed[c]+0, nres[c]+0, any_fail[c]+0
+          }
+          if (nres["__unknown__"] + 0 > 0) {
+            printf "__unknown__ %d %d %d %d\n", passed["__unknown__"]+0, failed["__unknown__"]+0, nres["__unknown__"]+0, any_fail["__unknown__"]+0
+          }
+        }
+      ' <<<"$out")
+
+      crate_failed=0
+      while read -r c np nf nres cfail; do
+        [[ -n "$c" ]] || continue
+        if [[ "$c" == "__unknown__" ]]; then
+          fail "host tests: $nres unattributed 'test result' line(s) in cargo output ($np/$((np + nf)))"
+          crate_failed=1
+          continue
+        fi
+        if [[ $cfail -ne 0 || $nf -gt 0 ]]; then
+          fail "$c: tests failed ($np/$((np + nf)))"
+          crate_failed=1
+        elif [[ $nres -eq 0 ]]; then
+          fail "$c: no 'test result' lines in cargo output"
+          crate_failed=1
+        elif [[ $np -eq 0 ]]; then
+          fail "$c: ran 0 tests ($np/$((np + nf)))"
+          crate_failed=1
+        else
+          pass "$c: $np/$((np + nf))"
+          TOTAL=$(( TOTAL + np ))
+        fi
+      done <<<"$summary"
+
+      # Fail closed on any cargo/compiler error, FAILED summary, or non-zero exit
+      # code even if per-crate counts looked green (e.g., a binary aborted mid-run
+      # or one crate failed to compile while others ran).
+      if grep -qE '^error' <<<"$out"; then
+        if [[ $crate_failed -eq 0 ]]; then
+          fail "host tests: cargo test reported error (exit $rc)"
+        fi
+        grep -E '^error' <<<"$out" | head -8 | sed 's/^/        /'
+      elif grep -qE '^test result: FAILED' <<<"$out" && [[ $crate_failed -eq 0 ]]; then
+        fail "host tests: FAILED test result in cargo output (exit $rc)"
+      elif [[ $rc -ne 0 && $crate_failed -eq 0 ]]; then
+        fail "host tests: cargo test exited $rc"
+      fi
     fi
-  done
-  info "total: $TOTAL host tests"
+  fi
+  info "total: $TOTAL host tests across ${#CRATES[@]} crates"
   # Zero is a failure, not a pass: an empty crate list or a test-count parse
   # that silently finds nothing must never read as green.
   [[ ${#CRATES[@]} -gt 0 && $TOTAL -gt 0 ]] || fail "host tests: discovered ${#CRATES[@]} crates, ran $TOTAL tests"
@@ -263,9 +393,6 @@ if [[ $TESTS_ONLY -eq 1 ]]; then
   exit 1
 fi
 
-note "link combos + budgets (floor $STACK_FLOOR B)"
-printf '        %-24s %10s %10s %12s\n' COMBO 'STACK GAP' MARGIN 'ROM FREE'
-
 # The two #75 diagnostic features ride together in ONE combo rather than two.
 # They must be here at all — a gated feature nothing builds is exactly the rot
 # this script was written to catch (see the `--features tts` story in the header)
@@ -273,25 +400,23 @@ printf '        %-24s %10s %10s %12s\n' COMBO 'STACK GAP' MARGIN 'ROM FREE'
 # price of one and additionally proves they compose: `heap-forensics` allocates
 # inside `log_heap` while `heap-hooks` counts every allocation, so building them
 # together is the case most likely to break.
-# `story` combos are here for the reason in this file's header: a default-off
-# feature's code is invisible until something links it, so leaving `story` out of
-# this list would let it rot exactly as `tts` once did. `story,tts` is included
-# because the two features' `.bss` is additive and the stack gap is the binding
-# budget — testing them only in isolation would miss the case that overruns it.
-# `story,tts,debug-console` is the thinnest combination in the tree and was
-# ungated. The file's own justification for testing `tts,debug-console` — that the
-# features' .bss is additive and the stack gap is the binding budget, so testing
-# them only in isolation misses the case that overruns it — applies with more force
-# once story is measured at 5,584 B of stack on its own. Estimated at ~+2,240 B of
-# margin from single-feature deltas; that estimate is exactly what needs replacing
-# with a link.
-# NOTE feature lists here are ADDITIVE to `default`, and `tts` is now IN default
-# (2026-07-29). So "" already includes tts, and the explicit "tts" / "story,tts" /
-# "story,tts,debug-console" entries are duplicates of "" / "story" /
-# "story,debug-console". Kept rather than pruned: they cost one link each and they
-# are the combos someone will type by hand when checking whether tts is the thing
-# that broke their budget. `--no-default-features` is how you measure WITHOUT it.
-COMBOS=("" "debug-console" "tts" "tts,debug-console" "heap-hooks,heap-forensics" "story" "story,debug-console" "story,tts" "story,tts,debug-console")
+# `story` combos are here for the same reason: a default-off feature's code is
+# invisible until something links it, so leaving `story` out of this list would
+# let it rot exactly as `tts` once did. `story,debug-console` is the thinnest
+# stack-margin combination in the tree because `story` and `debug-console` add
+# additive `.bss` on top of `default`.
+# NOTE feature lists here are ADDITIVE to `default`, and `tts` is IN `default`
+# (2026-07-29). So "" / "debug-console" / "story" / "story,debug-console"
+# ALREADY include `tts`. The 4 literal duplicates ("tts", "tts,debug-console",
+# "story,tts", "story,tts,debug-console") were pruned from the default matrix to
+# avoid 4 redundant fat-LTO links; `--only tts` or `--only tts,debug-console`
+# still works if passed explicitly. `--no-default-features` is how you measure
+# WITHOUT `tts`.
+COMBOS=("" "debug-console" "heap-hooks,heap-forensics" "story" "story,debug-console")
+# In --fast mode, all distinct combos are compile-checked via `cargo check`, and
+# full fat-LTO link + ELF budget gates run on the shipping image (`default`) and
+# the thinnest stack-margin image (`story,debug-console`).
+FAST_LINK_COMBOS=("" "story,debug-console")
 
 # NEVER-SHIP features must not appear in the gated matrix. `story-stub-slots` forces
 # the character page's worst frame so the 512 pool rung can be measured at all — it is
@@ -300,19 +425,72 @@ COMBOS=("" "debug-console" "tts" "tts,debug-console" "heap-hooks,heap-forensics"
 # deploy-time twin lives in `watchctl` (`refuse_if_never_ship`), which is the check
 # that matters, because preflight is run by a person and deploy is what puts bytes on
 # a wrist.
-for _c in "${COMBOS[@]}"; do
+for _c in "${COMBOS[@]}" "${FAST_LINK_COMBOS[@]}"; do
   case ",$_c," in
     *,story-stub-slots,*|*"story-stub-slots"*)
       echo "preflight: REFUSING — combo '$_c' contains a never-ship feature" >&2
       exit 2 ;;
   esac
 done
+
+CHECK_COMBOS=()
+LINK_COMBOS=("${COMBOS[@]}")
+if [[ $CHECK_ONLY -eq 1 ]]; then
+  CHECK_COMBOS=("${COMBOS[@]}")
+  LINK_COMBOS=()
+elif [[ $FAST -eq 1 ]]; then
+  CHECK_COMBOS=("${COMBOS[@]}")
+  LINK_COMBOS=("${FAST_LINK_COMBOS[@]}")
+fi
+
 if [[ -n "$ONLY" ]]; then
   # "default" is the human name for the empty feature set.
   [[ "$ONLY" == "default" ]] && ONLY=""
-  COMBOS=("$ONLY")
+  if [[ $CHECK_ONLY -eq 1 ]]; then
+    CHECK_COMBOS=("$ONLY")
+    LINK_COMBOS=()
+  elif [[ $FAST -eq 1 ]]; then
+    CHECK_COMBOS=("$ONLY")
+    LINK_COMBOS=("$ONLY")
+  else
+    LINK_COMBOS=("$ONLY")
+  fi
 fi
-for feat in "${COMBOS[@]}"; do
+
+if [[ ${#CHECK_COMBOS[@]} -gt 0 ]]; then
+  note "check combos (cargo check --bin $BIN)"
+  for feat in "${CHECK_COMBOS[@]}"; do
+    label=${feat:-default}
+    args=(check --bin "$BIN")
+    [[ -n "$feat" ]] && args+=(--features "$feat")
+    if [[ "$BUILDER" == "fambuild" ]]; then
+      out=$(fambuild "${args[@]}" 2>&1)
+      rc=$?
+    else
+      out=$("$CARGO" "${args[@]}" 2>&1)
+      rc=$?
+    fi
+    if [[ $rc -ne 0 ]] || grep -qE '^error' <<<"$out"; then
+      fail "$label (check): check failed"
+      grep -E '^error' <<<"$out" | head -4 | sed 's/^/        /'
+    else
+      pass "$label (check): compiles"
+    fi
+  done
+  if [[ $CHECK_ONLY -eq 1 ]]; then
+    info "NOTE: --check-only skips --release links and ELF stack/ROM/WSIGIL budget gates."
+  fi
+fi
+
+if [[ ${#LINK_COMBOS[@]} -gt 0 ]]; then
+if [[ $FAST -eq 1 ]]; then
+  note "link combos + budgets — --fast (floor $STACK_FLOOR B)"
+else
+  note "link combos + budgets (floor $STACK_FLOOR B)"
+fi
+printf '        %-24s %10s %10s %12s\n' COMBO 'STACK GAP' MARGIN 'ROM FREE'
+
+for feat in "${LINK_COMBOS[@]}"; do
   label=${feat:-default}
   args=(build --release --bin "$BIN")
   [[ -n "$feat" ]] && args+=(--features "$feat")
@@ -473,11 +651,24 @@ lower the floor (it is measured, not chosen)."
     pass "$label: links, stack margin +$margin B"
   fi
 done
+fi
 
 # --- verdict ---------------------------------------------------------------
-note "verdict"
+if [[ $CHECK_ONLY -eq 1 ]]; then
+  note "verdict (check only — ELF stack/ROM budgets skipped)"
+elif [[ $FAST -eq 1 ]]; then
+  note "verdict (fast)"
+else
+  note "verdict"
+fi
 if [[ ${#FAILURES[@]} -eq 0 ]]; then
-  pass "all gates green"
+  if [[ $CHECK_ONLY -eq 1 ]]; then
+    pass "host tests + check combos green (ELF budgets skipped)"
+  elif [[ $FAST -eq 1 ]]; then
+    pass "all --fast gates green"
+  else
+    pass "all gates green"
+  fi
   exit 0
 fi
 printf '  \033[31m%d gate(s) failed:\033[0m\n' "${#FAILURES[@]}"

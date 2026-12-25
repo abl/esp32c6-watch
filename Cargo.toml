@@ -10,6 +10,7 @@ version = "0.12.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
+default-run = "esp32c6-watch"
 
 [[bin]]
 name = "esp32c6-watch"
@@ -54,6 +55,7 @@ board-waveshare-c6 = [
     "has-die-temp", "has-light-sleep", "mesh-ota",
 ]
 board-cyd-c5 = [
+    "watch-ui/cyd",
     "esp-hal/esp32c5", "esp-rtos/esp32c5", "esp-radio/esp32c5",
     "esp-storage/esp32c5", "esp-bootloader-esp-idf/esp32c5",
     "esp-println/esp32c5", "esp-backtrace/esp32c5",
@@ -70,6 +72,7 @@ board-cyd-c5 = [
 # driver seam is proven against this chip — a capability is a tested claim,
 # not an inventory line.
 board-esp32s3-cyd = [
+    "watch-ui/cyd",
     # Registers 8 MB octal PSRAM as External at region 0 — see `has-psram`.
     "has-psram",
     "esp-hal/esp32s3", "esp-rtos/esp32s3", "esp-radio/esp32s3",
@@ -419,17 +422,18 @@ https-proto = { path = "crates/https-proto", optional = true }
 wifi-list = { path = "crates/wifi-list", optional = true }
 stt-proto = { path = "crates/stt-proto", optional = true }
 
-# Slint UI toolkit (no_std MCU backend, software renderer) — used by the
-# `slint-demo` binary only.
+# Slint UI toolkit (no_std MCU backend, software renderer) and the precompiled
+# Slint scene crate (isolated so root build.rs sigil stamping never triggers a
+# Slint recompile on Rust edits).
 slint = { version = "1.17.1", default-features = false, features = [
     "compat-1-2",
     "unsafe-single-threaded",
     "libm",
     "renderer-software",
 ] }
+watch-ui = { path = "crates/watch-ui" }
 
 [build-dependencies]
-slint-build = "1.17.1"
 # The same word tables the firmware uses for DEVICE names also name each BUILD
 # (`FORGE`), computed host-side in build.rs and passed in as a `rustc-env`
 # string. Depending on it here rather than re-copying the corpus is the whole
@@ -469,3 +473,17 @@ codegen-units = 1       # LLVM can perform better optimizations using a single t
 debug = 2               # prefer slower builds but better debugging experience
 lto = 'fat'
 opt-level = 's'
+
+# Fast inner-loop profile for local flashing (`cargo build --profile dev-flash`).
+# Keeps opt-level = "s" (inherited from release) and ed25519-compact's opt-level = "z"
+# so the image fits comfortably inside the 6 MiB C6 ROM and STACK_FLOOR while skipping
+# fat LTO and single-CGU codegen.
+[profile.dev-flash.package.ed25519-compact]
+opt-level = "z"
+
+[profile.dev-flash]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"

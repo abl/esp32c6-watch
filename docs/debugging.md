@@ -203,26 +203,33 @@ things worse.)
 - Over-the-air instead of USB: `tools/ota_push.sh` (see
   `docs/ota-deploy.md`).
 
-## WiFi debug channel — planned / next (firmware follow-on task)
+## WiFi debug channel (implemented — `debug-console` builds)
 
-The client side ships in watchctl/ui_test.py **now**; the firmware server is
-the next task. Contract the firmware must implement:
+Both client (`watchctl` / `tools/ui_test.py`) and firmware TCP server
+(`src/debug_console.rs::debug_tcp_task`) are implemented:
 
-- **Feature-gated TCP debug server** extending `debug-console`: same line
-  protocol as the serial console (`ping`/`state`/`tap`/`swipe`/`launch`/
-  `perf`/`beep`), plus `logs` which mirrors `println!` lines into a ring the
-  TCP session drains. Port **5555**.
-- **Auth**: LAN-only + shared secret. The client's first line is
-  `auth <token>`; the server drops the connection on mismatch or timeout.
-  Token lives in `.cargo/config.toml [env]` as `WATCH_DEBUG_TOKEN` (same
-  gitignored-config pattern as the MQTT creds / HA token; baked into the
-  firmware at build time via `option_env!`).
-- **Endpoint discovery via MQTT, not mDNS**: on server start the watch
-  publishes RETAINED `watch/<sigil>/debug/endpoint` = `<ip>:5555`, cleared on
-  clean shutdown. watchctl resolves it through the broker (ssh ubox0 +
-  mosquitto_sub, creds from the same config).
+- **Feature-gated TCP debug server** extending `debug-console`: listens on
+  `0.0.0.0:5555` whenever WiFi holds an IPv4 lease, serving one client at a
+  time with the exact same line protocol as the serial console
+  (`ping`/`state`/`tap`/`swipe`/`launch`/`home`/`perf`/`beep`/`chime`/`help`,
+  plus feature-gated commands), plus `logs`, which drains a 3 KB ring buffer
+  of boot/runtime/`[DBGCON]` lines and streams live updates until the client
+  disconnects.
+- **Auth (fail-closed)**: LAN-only + shared secret baked in via
+  `WATCH_DEBUG_TOKEN` (falling back to `WATCH_HA_TOKEN`, matching `watchctl`)
+  in `.cargo/config.toml [env]`. If neither is set or both are empty, the
+  server refuses to start and no endpoint is published. A newly accepted
+  client's first line must be `auth <token>\n` within 3 s, verified in
+  constant time; valid auth is accepted silently (no spurious reply line, so
+  pipelined commands stay aligned) and any mismatch/timeout drops the socket
+  immediately.
+- **Endpoint discovery via MQTT, not mDNS**: whenever IPv4 comes up or
+  changes (and on periodic MQTT bursts), `net_task`/`mqtt_ha` publishes
+  RETAINED `watch/<sigil>/debug/endpoint` = `<ip>:5555`, and clears it (empty
+  retained publish) on clean WiFi disconnect. `watchctl` resolves it through
+  the broker (`ssh ubox0` + `mosquitto_sub`, creds from the same config).
 
-Client-side behavior (already implemented):
+Client-side behavior:
 
 - `--transport usb|wifi|auto` (auto = USB if the serial is enumerated, else
   endpoint lookup). Transport matrix:

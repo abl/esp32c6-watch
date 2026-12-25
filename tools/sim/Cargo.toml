@@ -1,0 +1,28 @@
+# Standalone desktop Slint UI simulator for esp32c6-watch & CYD.
+# Deliberately NOT a member of the root firmware workspace (own `[workspace]`
+# table below) so `cargo build` at the repo root never sees it.
+[package]
+name = "watch-sim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+# Switch from Waveshare C6 (410x502, ui/slint/shell.slint) to CYD (320x240, ui/cyd/shell.slint).
+cyd = []
+
+[dependencies]
+slint = { version = "1.17.1", default-features = false, features = [
+    "compat-1-2",
+    "std",
+    "backend-winit",
+    "renderer-software",
+    "unstable-winit-030",
+] }
+png = "0.18"
+
+[build-dependencies]
+slint-build = "1.17.1"
+
+[workspace]

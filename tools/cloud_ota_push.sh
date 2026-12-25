@@ -7,6 +7,7 @@
 #   tools/cloud_ota_push.sh --target <sigil>      # build + target one watch (targets/<sigil>)
 #   tools/cloud_ota_push.sh --skip-build          # package + sign + upload existing release ELF
 #   tools/cloud_ota_push.sh --build-id <epoch>    # override unix-seconds build id
+#   tools/cloud_ota_push.sh --profile <name>      # cargo profile (default: release)
 #
 # Signing key:
 #   Reads Ed25519 private key PEM from $WATCH_OTA_SIGNING_KEY
@@ -21,13 +22,15 @@ KEY_FILE="${WATCH_OTA_SIGNING_KEY:-$HOME/.config/esp32c6-watch/ota-signing.pem}"
 TARGET="default"
 SKIP_BUILD=0
 EPOCH="$(date +%s)"
+PROFILE="release"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) TARGET="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --build-id) EPOCH="$2"; shift 2 ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    --profile) PROFILE="$2"; shift 2 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "cloud_ota_push: unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -45,14 +48,24 @@ if ! [[ "$EPOCH" =~ ^[1-9][0-9]{0,17}$ ]]; then
   exit 2
 fi
 
-if [[ -d "$(brew --prefix llvm@22 2>/dev/null || true)/bin" ]]; then
-  export PATH="$(brew --prefix llvm@22)/bin:$PATH"
+if command -v brew >/dev/null 2>&1; then
+  LLVM_PREFIX="$(brew --prefix llvm@22 2>/dev/null || true)"
+  if [[ -n "$LLVM_PREFIX" && -d "$LLVM_PREFIX/bin" ]]; then
+    export PATH="$LLVM_PREFIX/bin:$PATH"
+  fi
 fi
 
-ELF="$ROOT/target/riscv32imac-unknown-none-elf/release/esp32c6-watch"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+PROFILE_DIR="$PROFILE"
+[[ "$PROFILE" == "dev" ]] && PROFILE_DIR="debug"
+ELF="$TARGET_DIR/riscv32imac-unknown-none-elf/$PROFILE_DIR/esp32c6-watch"
 if [[ $SKIP_BUILD -eq 0 ]]; then
-  echo "cloud_ota_push: building release firmware with OTA_BUILD=$EPOCH ..."
-  OTA_BUILD="$EPOCH" cargo build --release
+  echo "cloud_ota_push: building $PROFILE firmware with OTA_BUILD=$EPOCH ..."
+  if [[ "$PROFILE" == "release" ]]; then
+    OTA_BUILD="$EPOCH" cargo build --release --bin esp32c6-watch
+  else
+    OTA_BUILD="$EPOCH" cargo build --profile "$PROFILE" --bin esp32c6-watch
+  fi
 fi
 if [[ ! -f "$ELF" ]]; then
   echo "cloud_ota_push: missing ELF at $ELF" >&2

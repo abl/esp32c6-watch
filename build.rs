@@ -4,45 +4,6 @@ fn main() {
     stamp_build_sigil();
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
-
-    // Slint UI for the `slint-demo` binary: compile the .slint file with
-    // resources (fonts/images) pre-rendered for the no_std software renderer.
-    // PER-BOARD SCENE ROOT (#cyd-c5). The Slint layouts are absolute-positioned
-    // for a specific panel, so each board compiles its own root:
-    //
-    //   board-waveshare-c6  -> ui/slint/shell.slint   (410x502 portrait)
-    //   board-cyd-c5        -> ui/cyd/shell.slint     (320x240 landscape)
-    //
-    // Both roots must export the same component surface (WatchShell + its
-    // properties/callbacks) — slint_shell.rs compiles against whichever is
-    // selected. The CYD set may import shared pieces from ui/slint/ (theme,
-    // controls) where their fixed sizes fit the smaller panel; that judgement
-    // is the layout work's, not this build script's.
-    //
-    // FALLBACK while the CYD set is being built: if the CYD root does not exist
-    // yet, compile the C6 scene and say so loudly — a 410x502 scene on a 320x240
-    // panel renders cropped garbage, but it LINKS, which is what the C5 arm
-    // needs for stack/image measurement before the layouts land. The warning is
-    // the discriminator between "wrong layout by fallback" and "wrong layout by
-    // bug".
-    // The S3 CYD is the same 320x240 landscape class, so it shares the ui/cyd
-    // scene set until a layout pass says otherwise (board_es3c28p.rs's panel
-    // facts differ driver-side — MADCTL/inversion — not scene-side).
-    let cyd = std::env::var("CARGO_FEATURE_BOARD_CYD_C5").is_ok()
-        || std::env::var("CARGO_FEATURE_BOARD_ESP32S3_CYD").is_ok();
-    let cyd_root = "ui/cyd/shell.slint";
-    let ui_root = if cyd && std::path::Path::new(cyd_root).exists() {
-        cyd_root
-    } else {
-        if cyd {
-            println!("cargo:warning=cyd-class board: {cyd_root} not present yet — compiling the C6 scene as a LINK-ONLY fallback (renders cropped on this panel)");
-        }
-        "ui/slint/shell.slint"
-    };
-    let slint_config = slint_build::CompilerConfiguration::new()
-        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
-    slint_build::compile_with_config(ui_root, slint_config)
-        .unwrap_or_else(|e| panic!("failed to compile {ui_root}: {e}"));
 }
 
 /// Stamp this build with a **realm-sigil forge name + short hash**, so the
@@ -82,12 +43,12 @@ fn main() {
 ///
 /// ## Freshness
 ///
-/// `slint_build` already emits `rerun-if-changed` for the `.slint` files, which
-/// NARROWS cargo's default "rerun on any package change" to just those — so
+/// Emitting any `rerun-if-changed` / `rerun-if-env-changed` NARROWS cargo's
+/// default "rerun on any package change" to just the declared inputs — so
 /// without the paths declared below, the stamp would go stale exactly when it
-/// matters (edit a `.rs`, reflash, read last build's name). Declaring `src`,
-/// `ui` and `.git/HEAD` costs a `slint` recompile on each source edit; a version
-/// label that silently lags the binary is not worth saving those seconds.
+/// matters (edit a `.rs`, reflash, read last build's name). Slint codegen now
+/// lives in `crates/watch-ui`, so rerunning this build script on source/git
+/// edits only restamps the sigil and no longer recompiles the Slint scene.
 fn stamp_build_sigil() {
     // Bake the push-OTA build epoch into a GREPPABLE marker (appended to WSIGIL
     // below) so any publisher can read an image's baked OTA_BUILD before it
@@ -117,9 +78,9 @@ fn stamp_build_sigil() {
     // this whole mechanism exists to prevent, one level down.
     //
     // A path that does NOT exist makes cargo treat the crate as permanently
-    // dirty ("the file `X` is missing", every build), which here would mean a
-    // full slint recompile forever, visible only under `cargo build -v`. So
-    // optional paths are declared only when present.
+    // dirty ("the file `X` is missing", every build), which would rerun this
+    // build script and rebuild the root crate forever, visible only under
+    // `cargo build -v`. So optional paths are declared only when present.
     for path in [
         "src",
         "ui",

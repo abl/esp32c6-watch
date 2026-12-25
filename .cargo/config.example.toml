@@ -3,6 +3,9 @@ runner = "espflash flash --monitor --chip esp32c6 --flash-size 16mb --partition-
 
 [env]
 ESP_LOG="info"
+# Shared secret for the WiFi debug console (`--features debug-console`, TCP :5555,
+# used by tools/watchctl and tools/ui_test.py). Never commit .cargo/config.toml.
+# WATCH_DEBUG_TOKEN="your-random-hex-token"
 
 [build]
 rustflags = [
@@ -13,6 +16,11 @@ rustflags = [
 
 target = "riscv32imac-unknown-none-elf"
 
+# Tip: in a fresh git worktree, run `tools/worktree-setup.sh` to copy this file
+# from the main checkout and audit build tools. For fast inner-loop builds using
+# the incremental `dev-flash` profile, shared `CARGO_TARGET_DIR`, and optional
+# `sccache`, use `tools/dev.sh` (see `tools/dev.sh --help`).
+#
 # Copy to .cargo/config.toml and add under [env]:
 #   WIFI_SSID="YourNetwork"
 #   WIFI_PASS="YourPassword"

@@ -1,10 +1,29 @@
 //! Debug console — **UI test automator** (cargo feature `debug-console`).
 //!
-//! Lets a HOST script drive + measure the watch UI over the USB-Serial-JTAG,
-//! replacing the manual flash-and-glass-test loop. The host sends newline-
-//! delimited text commands; this task injects them as *synthetic input on the
-//! exact same path as real touch* and reports UI state + per-frame render
-//! timing. See `tools/ui_test.py`.
+//! Lets a HOST script drive + measure the watch UI over USB-Serial-JTAG or
+//! WiFi TCP (port 5555, token-gated), replacing the manual flash-and-glass-test
+//! loop. The host sends newline-delimited text commands; this task injects them
+//! as *synthetic input on the exact same path as real touch* and reports UI
+//! state + per-frame render timing. See `tools/ui_test.py` and `tools/watchctl`.
+//!
+//! ## WiFi debug TCP server (`debug_tcp_task`)
+//!
+//! When built with `debug-console` AND a non-empty `WATCH_DEBUG_TOKEN` (or
+//! `WATCH_HA_TOKEN` fallback, matching `tools/watchctl::debug_token()`),
+//! `debug_tcp_task` listens on `0.0.0.0:5555` whenever WiFi holds an IPv4
+//! lease. If neither token is set, the server **fails closed** (never listens).
+//!
+//! - Single active client at a time; loops accepting the next after close.
+//! - Client's first line MUST be `auth <token>\n` within 3 s, checked in
+//!   constant time; any mismatch, missing prefix, or timeout drops the socket
+//!   immediately without executing commands. Valid auth is accepted silently
+//!   (no reply line) so pipelined commands (`auth <tok>\nping\n` / `logs\n`)
+//!   stay aligned with `tools/ui_test.py` and `tools/watchctl`.
+//! - Sending `logs` switches the connection into streaming mode: drains the
+//!   buffered log ring and tails new lines until the client disconnects.
+//! - Socket rx/tx buffers (1 KB each) and the inner server future are
+//!   heap-allocated via fallible allocs so `.bss` (and the C6 stack gap) stays
+//!   unaffected.
 //!
 //! ## Sharing the USB-Serial-JTAG with `println!` (esp-println)
 //!
@@ -42,15 +61,26 @@
 //!                          HTTPS does when it closes
 //!   - `stt <ms>`         — on the Ask or Message screen: hold the talk button for that long
 //!   - `ask <words>`      — on the Ask or Message screen: as if this had been said
+//!   - `logs`             — (TCP only) stream buffered + live log lines until close
 //!   - `ping` / `help`
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::cell::RefCell;
 use core::fmt::Write as _;
+use core::future::Future;
+use core::pin::Pin;
+use core::ptr::NonNull;
 
 use critical_section::Mutex;
+use embassy_futures::select::{select, Either};
+use embassy_net::tcp::TcpSocket;
+use embassy_net::Stack;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
+use embassy_time::{with_timeout, Duration, Timer};
 use embedded_io_async::Read as _;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_hal::Async;
@@ -299,7 +329,221 @@ pub fn arm_exempt() {
 }
 
 // ============================================================================
-// Console task
+// Log ring buffer (for TCP `logs` streaming)
+// ============================================================================
+
+/// TCP port for the WiFi debug console (`watchctl` / `tools/ui_test.py`).
+pub const DEBUG_TCP_PORT: u16 = 5555;
+/// Max wait for the client's initial `auth <token>\n` line.
+const TCP_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Heap-backed log ring capacity (bytes) drained by TCP `logs`.
+const LOG_RING_CAP: usize = 3072;
+/// Max TCP input line length (`auth ` + long token, or any console command).
+const TCP_LINE_CAP: usize = 160;
+/// Single-line `[DBGCON]` reply capacity (matches `report_perf` max length).
+const REPLY_CAP: usize = 384;
+/// TCP socket RX/TX buffer sizes (heap-allocated while listening).
+const TCP_RX_BUF: usize = 1024;
+const TCP_TX_BUF: usize = 1024;
+
+const fn non_empty(o: Option<&'static str>) -> Option<&'static str> {
+    match o {
+        Some(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+/// Shared secret for the WiFi debug channel (`WATCH_DEBUG_TOKEN` preferred,
+/// fallback `WATCH_HA_TOKEN`, matching `tools/watchctl::debug_token()`).
+/// `None` when both are unset or empty -> fail closed.
+const fn debug_token() -> Option<&'static str> {
+    match non_empty(option_env!("WATCH_DEBUG_TOKEN")) {
+        Some(t) => Some(t),
+        None => non_empty(option_env!("WATCH_HA_TOKEN")),
+    }
+}
+
+/// True iff a non-empty WiFi debug token was baked into this build.
+pub const fn has_tcp_token() -> bool {
+    debug_token().is_some()
+}
+
+/// Constant-time comparison against the fixed-length secret `expected`.
+/// Always iterates `expected.len()` bytes without short-circuiting.
+fn ct_eq(given: &[u8], expected: &[u8]) -> bool {
+    let mut diff = if given.len() == expected.len() { 0u8 } else { 1u8 };
+    for (i, &e) in expected.iter().enumerate() {
+        let g = given.get(i).copied().unwrap_or(0);
+        diff |= core::hint::black_box(g ^ e);
+    }
+    core::hint::black_box(diff) == 0
+}
+
+struct LogRing {
+    buf: Vec<u8>,
+    /// Total bytes written since boot (monotonic). Valid bytes live in
+    /// `[total.saturating_sub(buf.len() as u64) .. total]` modulo `buf.len()`.
+    total: u64,
+}
+
+static LOG_RING: Mutex<RefCell<LogRing>> = Mutex::new(RefCell::new(LogRing {
+    buf: Vec::new(),
+    total: 0,
+}));
+static LOG_RING_INIT: AtomicBool = AtomicBool::new(false);
+static LOG_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+fn ensure_log_ring() {
+    if LOG_RING_INIT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut v = Vec::new();
+    if v.try_reserve_exact(LOG_RING_CAP).is_ok() {
+        v.resize(LOG_RING_CAP, 0);
+        critical_section::with(|cs| {
+            LOG_RING.borrow(cs).borrow_mut().buf = v;
+        });
+    }
+}
+
+/// Append one line (adding `\n` if absent) into the debug log ring and wake
+/// any active TCP `logs` streamer.
+pub fn log_line(line: &str) {
+    if line.is_empty() {
+        return;
+    }
+    ensure_log_ring();
+    let bytes = line.as_bytes();
+    let add_nl = !bytes.ends_with(b"\n");
+    let wrote = critical_section::with(|cs| {
+        let mut r = LOG_RING.borrow(cs).borrow_mut();
+        let cap = r.buf.len();
+        if cap == 0 {
+            return false;
+        }
+        let push_slice = |r: &mut LogRing, data: &[u8]| {
+            let cap = r.buf.len();
+            let data = if data.len() > cap {
+                &data[data.len() - cap..]
+            } else {
+                data
+            };
+            let start = (r.total as usize) % cap;
+            let first = core::cmp::min(data.len(), cap - start);
+            r.buf[start..start + first].copy_from_slice(&data[..first]);
+            let rem = data.len() - first;
+            if rem > 0 {
+                r.buf[..rem].copy_from_slice(&data[first..]);
+            }
+            r.total = r.total.wrapping_add(data.len() as u64);
+        };
+        push_slice(&mut r, bytes);
+        if add_nl {
+            push_slice(&mut r, b"\n");
+        }
+        true
+    });
+    if wrote {
+        LOG_WAKE.signal(());
+    }
+}
+
+/// Format into a small stack buffer and push into the debug log ring.
+pub fn log_fmt(args: core::fmt::Arguments<'_>) {
+    let mut s: heapless::String<256> = heapless::String::new();
+    let _ = s.write_fmt(args);
+    log_line(s.as_str());
+}
+
+/// Format once, print to serial via `println!`, and mirror into the log ring.
+pub fn log_println(args: core::fmt::Arguments<'_>) {
+    let mut s: heapless::String<256> = heapless::String::new();
+    let _ = s.write_fmt(args);
+    println!("{}", s);
+    log_line(s.as_str());
+}
+
+/// Starting cursor for a fresh `logs` stream: oldest retained byte, advanced
+/// past any partial leading line after wrap.
+fn log_ring_start_cursor() -> u64 {
+    critical_section::with(|cs| {
+        let r = LOG_RING.borrow(cs).borrow();
+        let cap = r.buf.len() as u64;
+        if cap == 0 || r.total == 0 {
+            return r.total;
+        }
+        if r.total <= cap {
+            return 0;
+        }
+        let oldest = r.total - cap;
+        let mut c = oldest;
+        while c < r.total {
+            if r.buf[(c as usize) % (cap as usize)] == b'\n' {
+                return c + 1;
+            }
+            c += 1;
+        }
+        r.total
+    })
+}
+
+/// Copy up to `dst.len()` unread bytes starting at `*cursor`, advancing it.
+fn log_ring_read(cursor: &mut u64, dst: &mut [u8]) -> usize {
+    critical_section::with(|cs| {
+        let r = LOG_RING.borrow(cs).borrow();
+        let cap = r.buf.len();
+        if cap == 0 {
+            return 0;
+        }
+        let oldest = r.total.saturating_sub(cap as u64);
+        if *cursor < oldest {
+            let mut c = oldest;
+            while c < r.total {
+                if r.buf[(c as usize) % cap] == b'\n' {
+                    c += 1;
+                    break;
+                }
+                c += 1;
+            }
+            *cursor = c;
+        }
+        let avail = r.total.saturating_sub(*cursor) as usize;
+        let n = core::cmp::min(avail, dst.len());
+        if n == 0 {
+            return 0;
+        }
+        let start = (*cursor as usize) % cap;
+        let first = core::cmp::min(n, cap - start);
+        dst[..first].copy_from_slice(&r.buf[start..start + first]);
+        let rem = n - first;
+        if rem > 0 {
+            dst[first..n].copy_from_slice(&r.buf[..rem]);
+        }
+        *cursor += n as u64;
+        n
+    })
+}
+
+/// Fallible `Box::pin` so `debug_tcp_task`'s future stays off `.bss` without
+/// risking an OOM panic.
+fn try_pin<F: Future>(future: F) -> Option<Pin<Box<F>>> {
+    let layout = Layout::new::<F>();
+    if layout.size() == 0 {
+        return Some(Box::pin(future));
+    }
+    // SAFETY: `layout.size() > 0`.
+    let ptr = NonNull::new(unsafe { alloc::alloc::alloc(layout) })?.cast::<F>();
+    // SAFETY: freshly allocated memory matching `F`'s layout, initialised
+    // before handing ownership to `Box`.
+    let boxed = unsafe {
+        ptr.write(future);
+        Box::from_raw(ptr.as_ptr())
+    };
+    Some(Box::into_pin(boxed))
+}
+
+// ============================================================================
+// Console tasks (USB-Serial-JTAG + WiFi TCP)
 // ============================================================================
 
 /// The debug-console task: read newline-delimited commands from the
@@ -307,7 +551,7 @@ pub fn arm_exempt() {
 /// `println!`), and inject synthetic input / report state.
 #[embassy_executor::task]
 pub async fn debug_console_task(mut usb: UsbSerialJtag<'static, Async>) -> ! {
-    println!("[DBGCON] ready");
+    log_println(format_args!("[DBGCON] ready"));
     let mut line = [0u8; 96];
     let mut len = 0usize;
     let mut buf = [0u8; 32];
@@ -317,7 +561,12 @@ pub async fn debug_console_task(mut usb: UsbSerialJtag<'static, Async>) -> ! {
             match b {
                 b'\n' | b'\r' => {
                     if len > 0 {
-                        handle_line(&line[..len]);
+                        let mut reply: heapless::String<REPLY_CAP> = heapless::String::new();
+                        handle_line(&line[..len], &mut reply);
+                        if !reply.is_empty() {
+                            println!("{}", reply);
+                            log_line(reply.as_str());
+                        }
                         len = 0;
                     }
                 }
@@ -328,7 +577,7 @@ pub async fn debug_console_task(mut usb: UsbSerialJtag<'static, Async>) -> ! {
                     } else {
                         // Overflow: drop the line so parsing stays deterministic.
                         len = 0;
-                        println!("[DBGCON] err line-too-long");
+                        log_println(format_args!("[DBGCON] err line-too-long"));
                     }
                 }
             }
@@ -336,14 +585,238 @@ pub async fn debug_console_task(mut usb: UsbSerialJtag<'static, Async>) -> ! {
     }
 }
 
+/// WiFi TCP debug-console server (port 5555, token-gated, fail-closed).
+/// Single active client at a time; fails closed immediately if neither
+/// `WATCH_DEBUG_TOKEN` nor `WATCH_HA_TOKEN` was baked into this build.
+#[embassy_executor::task]
+pub async fn debug_tcp_task(stack: Stack<'static>) {
+    let Some(token) = debug_token() else {
+        log_println(format_args!(
+            "[DBGCON-TCP] disabled (WATCH_DEBUG_TOKEN / WATCH_HA_TOKEN unset)"
+        ));
+        return;
+    };
+    match try_pin(run_tcp_server(stack, token)) {
+        Some(fut) => fut.await,
+        None => log_println(format_args!(
+            "[DBGCON-TCP] failed: no heap memory to start"
+        )),
+    }
+}
+
+async fn run_tcp_server(stack: Stack<'static>, token: &'static str) -> ! {
+    let mut rx_buf = Vec::new();
+    let mut tx_buf = Vec::new();
+    if rx_buf.try_reserve_exact(TCP_RX_BUF).is_err()
+        || tx_buf.try_reserve_exact(TCP_TX_BUF).is_err()
+    {
+        log_println(format_args!(
+            "[DBGCON-TCP] failed: no heap for socket buffers"
+        ));
+        loop {
+            Timer::after(Duration::from_secs(3600)).await;
+        }
+    }
+    rx_buf.resize(TCP_RX_BUF, 0);
+    tx_buf.resize(TCP_TX_BUF, 0);
+
+    let mut last_ip: Option<[u8; 4]> = None;
+    loop {
+        stack.wait_config_up().await;
+        let cur_ip = stack.config_v4().map(|c| c.address.address().octets());
+        if cur_ip != last_ip {
+            if let Some([a, b, c, d]) = cur_ip {
+                log_println(format_args!(
+                    "[DBGCON-TCP] listening on {a}.{b}.{c}.{d}:{DEBUG_TCP_PORT}"
+                ));
+            }
+            last_ip = cur_ip;
+        }
+
+        let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+        socket.set_timeout(None);
+        match select(socket.accept(DEBUG_TCP_PORT), stack.wait_config_down()).await {
+            Either::First(Ok(())) => {
+                serve_tcp_client(&mut socket, token).await;
+                socket.close();
+                let _ = with_timeout(Duration::from_millis(500), socket.flush()).await;
+                socket.abort();
+            }
+            Either::First(Err(_)) => {
+                socket.abort();
+                Timer::after(Duration::from_millis(250)).await;
+            }
+            Either::Second(()) => {
+                socket.abort();
+                last_ip = None;
+            }
+        }
+    }
+}
+
+struct TcpRxBuf {
+    buf: [u8; 128],
+    pos: usize,
+    len: usize,
+}
+
+enum LineResult {
+    Line(usize),
+    Eof,
+    TooLong,
+    Io,
+}
+
+async fn read_line(
+    socket: &mut TcpSocket<'_>,
+    rx: &mut TcpRxBuf,
+    line_buf: &mut [u8],
+) -> LineResult {
+    let mut out_len = 0usize;
+    let mut overflow = false;
+    loop {
+        while rx.pos < rx.len {
+            let b = rx.buf[rx.pos];
+            rx.pos += 1;
+            if b == b'\n' {
+                if overflow {
+                    return LineResult::TooLong;
+                }
+                if out_len > 0 && line_buf[out_len - 1] == b'\r' {
+                    out_len -= 1;
+                }
+                return LineResult::Line(out_len);
+            }
+            if out_len < line_buf.len() {
+                line_buf[out_len] = b;
+                out_len += 1;
+            } else {
+                overflow = true;
+            }
+        }
+        rx.pos = 0;
+        rx.len = 0;
+        match socket.read(&mut rx.buf).await {
+            Ok(0) => {
+                if out_len > 0 && !overflow {
+                    if line_buf[out_len - 1] == b'\r' {
+                        out_len -= 1;
+                    }
+                    return LineResult::Line(out_len);
+                }
+                return LineResult::Eof;
+            }
+            Ok(n) => rx.len = n,
+            Err(_) => return LineResult::Io,
+        }
+    }
+}
+
+async fn tcp_write_all(socket: &mut TcpSocket<'_>, mut buf: &[u8]) -> Result<(), ()> {
+    while !buf.is_empty() {
+        match socket.write(buf).await {
+            Ok(0) | Err(_) => return Err(()),
+            Ok(n) => buf = &buf[n..],
+        }
+    }
+    Ok(())
+}
+
+async fn tcp_write_line(socket: &mut TcpSocket<'_>, line: &[u8]) -> Result<(), ()> {
+    tcp_write_all(socket, line).await?;
+    tcp_write_all(socket, b"\n").await
+}
+
+async fn serve_tcp_client(socket: &mut TcpSocket<'_>, token: &'static str) {
+    let mut rx = TcpRxBuf {
+        buf: [0u8; 128],
+        pos: 0,
+        len: 0,
+    };
+    let mut line_buf = [0u8; TCP_LINE_CAP];
+
+    // Step 1: fail-closed auth — first line must be `auth <token>` within 3 s.
+    // Accepted silently (no reply line) so pipelined commands stay in sync
+    // with `tools/ui_test.py` and `tools/watchctl`.
+    let auth_ok = match with_timeout(TCP_AUTH_TIMEOUT, read_line(socket, &mut rx, &mut line_buf)).await {
+        Ok(LineResult::Line(n)) => match line_buf[..n].strip_prefix(b"auth ") {
+            Some(given) => ct_eq(given, token.as_bytes()),
+            None => false,
+        },
+        _ => false,
+    };
+    if !auth_ok {
+        log_println(format_args!("[DBGCON-TCP] auth rejected/timeout"));
+        return;
+    }
+
+    socket.set_keep_alive(Some(Duration::from_secs(15)));
+    socket.set_timeout(Some(Duration::from_secs(30)));
+    log_println(format_args!("[DBGCON-TCP] client connected"));
+
+    let mut reply: heapless::String<REPLY_CAP> = heapless::String::new();
+    loop {
+        match read_line(socket, &mut rx, &mut line_buf).await {
+            LineResult::Line(0) => continue,
+            LineResult::Line(n) => {
+                if let Ok(s) = core::str::from_utf8(&line_buf[..n]) {
+                    if s.trim() == "logs" {
+                        stream_logs(socket).await;
+                        break;
+                    }
+                }
+                reply.clear();
+                handle_line(&line_buf[..n], &mut reply);
+                if !reply.is_empty() {
+                    println!("{}", reply);
+                    log_line(reply.as_str());
+                    if tcp_write_line(socket, reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            LineResult::TooLong => {
+                let msg = "[DBGCON] err line-too-long";
+                println!("{}", msg);
+                log_line(msg);
+                if tcp_write_line(socket, msg.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            LineResult::Eof | LineResult::Io => break,
+        }
+    }
+    log_println(format_args!("[DBGCON-TCP] client disconnected"));
+}
+
+async fn stream_logs(socket: &mut TcpSocket<'_>) {
+    let mut cursor = log_ring_start_cursor();
+    let mut chunk = [0u8; 256];
+    let mut rx_sink = [0u8; 32];
+    loop {
+        let n = log_ring_read(&mut cursor, &mut chunk);
+        if n > 0 {
+            if tcp_write_all(socket, &chunk[..n]).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        match select(LOG_WAKE.wait(), socket.read(&mut rx_sink)).await {
+            Either::First(()) => {}
+            Either::Second(Ok(0) | Err(_)) => return,
+            Either::Second(Ok(_)) => {}
+        }
+    }
+}
+
 /// Listed in `help` only where it exists, like `heap`.
 const HELP_HTTPS: &str = if cfg!(feature = "https") { " | stt <ms> | ask <words> | https [release]" } else { "" };
 
-fn handle_line(bytes: &[u8]) {
+fn handle_line(bytes: &[u8], out: &mut heapless::String<REPLY_CAP>) {
     let s = match core::str::from_utf8(bytes) {
         Ok(s) => s.trim(),
         Err(_) => {
-            println!("[DBGCON] err non-utf8");
+            let _ = out.push_str("[DBGCON] err non-utf8");
             return;
         }
     };
@@ -388,12 +861,14 @@ fn handle_line(bytes: &[u8]) {
                         tap: true,
                     };
                     if queue(press) && queue(hold) && queue(release) {
-                        println!("[DBGCON] ok tap {} {}", x, y);
+                        let _ = write!(out, "[DBGCON] ok tap {} {}", x, y);
                     } else {
-                        println!("[DBGCON] err queue-full");
+                        let _ = out.push_str("[DBGCON] err queue-full");
                     }
                 }
-                _ => println!("[DBGCON] err usage: tap <x> <y>"),
+                _ => {
+                    let _ = out.push_str("[DBGCON] err usage: tap <x> <y>");
+                }
             }
         }
         "swipe" => {
@@ -422,37 +897,53 @@ fn handle_line(bytes: &[u8]) {
                         tap: false,
                     };
                     if queue(f) {
-                        println!("[DBGCON] ok swipe {} y={}", dir_name(d), start_y);
+                        let _ = write!(out, "[DBGCON] ok swipe {} y={}", dir_name(d), start_y);
                     } else {
-                        println!("[DBGCON] err queue-full");
+                        let _ = out.push_str("[DBGCON] err queue-full");
                     }
                 }
-                None => println!("[DBGCON] err usage: swipe up|down|left|right [start_y]"),
+                None => {
+                    let _ = out.push_str("[DBGCON] err usage: swipe up|down|left|right [start_y]");
+                }
             }
         }
         "launch" => match it.next().and_then(|v| v.parse::<usize>().ok()) {
             Some(idx) => match registry::launch_state(idx) {
                 Some(st) => {
                     if queue(Inject::Launch(idx)) {
-                        println!("[DBGCON] ok launch {} ({:?})", idx, st);
+                        let _ = write!(out, "[DBGCON] ok launch {} ({:?})", idx, st);
                     } else {
-                        println!("[DBGCON] err queue-full");
+                        let _ = out.push_str("[DBGCON] err queue-full");
                     }
                 }
-                None => println!("[DBGCON] err launch: bad index {}", idx),
+                None => {
+                    let _ = write!(out, "[DBGCON] err launch: bad index {}", idx);
+                }
             },
-            None => println!("[DBGCON] err usage: launch <idx>"),
+            None => {
+                let _ = out.push_str("[DBGCON] err usage: launch <idx>");
+            }
         },
         "home" => {
             if queue(Inject::Home) {
-                println!("[DBGCON] ok home");
+                let _ = out.push_str("[DBGCON] ok home");
             } else {
-                println!("[DBGCON] err queue-full");
+                let _ = out.push_str("[DBGCON] err queue-full");
             }
         }
         "state" => {
             let s = critical_section::with(|cs| *UI_STATE.borrow(cs).borrow());
-            println!(
+            let mut ip: heapless::String<15> = heapless::String::new();
+            match s.ip {
+                Some([a, b, c, d]) => {
+                    let _ = write!(ip, "{a}.{b}.{c}.{d}");
+                }
+                None => {
+                    let _ = write!(ip, "none");
+                }
+            }
+            let _ = write!(
+                out,
                 "[DBGCON] state app={:?} page={} launcher={} screen={} wifi={} ble={} mesh={} modal={} story={}/{}/{}/{} ip={}",
                 s.app,
                 s.page,
@@ -466,23 +957,13 @@ fn handle_line(bytes: &[u8]) {
                 s.story.1,
                 s.story.2 as u8,
                 s.story.3 as u8,
-                {
-                    // no_std, no alloc here: heapless + the fmt::Write already
-                    // imported at the top of this file.
-                    let mut ip: heapless::String<15> = heapless::String::new();
-                    match s.ip {
-                        Some([a, b, c, d]) => {
-                            let _ = write!(ip, "{a}.{b}.{c}.{d}");
-                        }
-                        None => {
-                            let _ = write!(ip, "none");
-                        }
-                    }
-                    ip
-                }
+                ip
             );
         }
-        "perf" => report_perf(),
+        "perf" => report_perf(out),
+        "logs" => {
+            let _ = out.push_str("[DBGCON] err logs: TCP only (serial already streams)");
+        }
         #[cfg(feature = "bard")]
         "bard" => {
             // bard [prompt words...] — generate a short story on-device and
@@ -503,13 +984,14 @@ fn handle_line(bytes: &[u8]) {
             // Seed varies per call so repeated invocations differ; derived
             // from uptime is unavailable here, so a fixed-but-distinct seed.
             crate::apps::bard::generate(p, 0xC0FFEE, 160);
+            let _ = out.push_str("[DBGCON] ok bard");
         }
         #[cfg(feature = "cast")]
         "cast" => {
             // cast <a.b.c.d> <w> <h>  |  cast off
             if it.clone().next() == Some("off") {
                 let _ = queue(Inject::Cast { ip: [0; 4], w: 0, h: 0, on: false });
-                println!("[DBGCON] ok cast off");
+                let _ = out.push_str("[DBGCON] ok cast off");
             } else {
                 let ip = it.next().and_then(parse_ipv4);
                 let w = it.next().and_then(|v| v.parse::<u8>().ok());
@@ -517,9 +999,15 @@ fn handle_line(bytes: &[u8]) {
                 match (ip, w, h) {
                     (Some(ip), Some(w), Some(h)) if w > 0 && h > 0 => {
                         let _ = queue(Inject::Cast { ip, w, h, on: true });
-                        println!("[DBGCON] ok cast {}.{}.{}.{} {}x{}", ip[0], ip[1], ip[2], ip[3], w, h);
+                        let _ = write!(
+                            out,
+                            "[DBGCON] ok cast {}.{}.{}.{} {}x{}",
+                            ip[0], ip[1], ip[2], ip[3], w, h
+                        );
                     }
-                    _ => println!("[DBGCON] err usage: cast <a.b.c.d> <w> <h> | cast off"),
+                    _ => {
+                        let _ = out.push_str("[DBGCON] err usage: cast <a.b.c.d> <w> <h> | cast off");
+                    }
                 }
             }
         }
@@ -533,7 +1021,7 @@ fn handle_line(bytes: &[u8]) {
             let n = mic_dsp::fill_tone_mono_s16le(&mut buf, 16_000, 800, 50, 12_000, 2);
             let queued = crate::peripherals::audio_out::play_pcm(&buf[..n]);
             let _ = queue(Inject::Touch { point: None, swipe: None, start_y: 0, tap: false });
-            println!("[DBGCON] ok beep ({} of {} B queued)", queued, n);
+            let _ = write!(out, "[DBGCON] ok beep ({} of {} B queued)", queued, n);
         }
         "chime" => {
             // Fire the FULL watch-ping chime (#58) on a single watch — the same
@@ -542,44 +1030,59 @@ fn handle_line(bytes: &[u8]) {
             // loop so the per-tick service_amp raises the amp promptly.
             let (sent, n, err) = crate::peripherals::audio_out::play_chime();
             let _ = queue(Inject::Touch { point: None, swipe: None, start_y: 0, tap: false });
-            println!("[DBGCON] ok chime sent={} first={}B err={}", sent, n, err);
+            let _ = write!(out, "[DBGCON] ok chime sent={} first={}B err={}", sent, n, err);
         }
         #[cfg(feature = "https")]
         // On the Ask or Message screen: as if the button were held for this long.
         "stt" => match it.next().and_then(|v| v.parse::<u32>().ok()) {
             Some(ms @ 1..=20_000) => {
                 STT_HOLD_MS.store(ms, Ordering::Relaxed);
-                println!("[DBGCON] ok stt {ms}");
+                let _ = write!(out, "[DBGCON] ok stt {ms}");
             }
-            _ => println!("[DBGCON] err usage: stt <ms>"),
+            _ => {
+                let _ = out.push_str("[DBGCON] err usage: stt <ms>");
+            }
         },
         #[cfg(feature = "https")]
         "ask" => match s.split_once(' ') {
             Some((_, question)) => {
                 let question = Some(question.trim().into());
                 critical_section::with(|cs| *ASK.borrow(cs).borrow_mut() = question);
-                println!("[DBGCON] ok ask");
+                let _ = out.push_str("[DBGCON] ok ask");
             }
-            None => println!("[DBGCON] err usage: ask <words>"),
+            None => {
+                let _ = out.push_str("[DBGCON] err usage: ask <words>");
+            }
         },
         #[cfg(feature = "https")]
         "https" => {
             use crate::net::{net_task, tls};
             match it.next() {
                 None if tls::Host::LlmGateway.name().is_none() => {
-                    println!("[DBGCON] err https: LLM_HOST is not set in this build");
+                    let _ = out.push_str("[DBGCON] err https: LLM_HOST is not set in this build");
                 }
-                None if net_task::send(net_task::NetCmd::Https) => println!("[DBGCON] ok https"),
-                None => println!("[DBGCON] err queue-full"),
+                None if net_task::send(net_task::NetCmd::Https) => {
+                    let _ = out.push_str("[DBGCON] ok https");
+                }
+                None => {
+                    let _ = out.push_str("[DBGCON] err queue-full");
+                }
                 Some("release") => {
                     tls::release();
                     let (free, largest) = crate::net::tls_mem::pool();
-                    println!("[DBGCON] ok https release, reclaimed free={free} largest={largest}");
+                    let _ = write!(
+                        out,
+                        "[DBGCON] ok https release, reclaimed free={free} largest={largest}"
+                    );
                 }
-                Some(_) => println!("[DBGCON] err usage: https [release]"),
+                Some(_) => {
+                    let _ = out.push_str("[DBGCON] err usage: https [release]");
+                }
             }
         }
-        "ping" => println!("[DBGCON] ok pong"),
+        "ping" => {
+            let _ = out.push_str("[DBGCON] ok pong");
+        }
         // Bracket an ARBITRARY runtime event with the heap-hooks size histogram
         // (#75). `heap_mark`/`heap_span` in main.rs only bracket boot spans
         // (scene / wifi / ble), so nothing could attribute an allocation burst
@@ -598,28 +1101,41 @@ fn handle_line(bytes: &[u8]) {
             let now = crate::heap_hooks::snapshot();
             let prev = critical_section::with(|cs| HEAP_MARK.borrow(cs).replace(Some(now)));
             match prev {
-                None => println!("[DBGCON] ok heap mark"),
-                Some(since) => crate::heap_hooks::report("dbgcon", &since),
+                None => {
+                    let _ = out.push_str("[DBGCON] ok heap mark");
+                }
+                Some(since) => {
+                    crate::heap_hooks::report("dbgcon", &since);
+                    let _ = out.push_str("[DBGCON] ok heap");
+                }
             }
         }
         // `heap` is listed only when it EXISTS. A help text that advertises a
         // command which answers "err unknown" sends the reader looking for a typo
         // in their own input rather than at their feature flags.
         #[cfg(feature = "heap-hooks")]
-        "help" => println!(
-            "[DBGCON] cmds: tap <x> <y> | swipe up|down|left|right | launch <idx> | home | state | perf | beep | chime | ping | heap{HELP_HTTPS}"
-        ),
+        "help" => {
+            let _ = write!(
+                out,
+                "[DBGCON] cmds: tap <x> <y> | swipe up|down|left|right | launch <idx> | home | state | perf | beep | chime | logs | ping | heap{HELP_HTTPS}"
+            );
+        }
         #[cfg(not(feature = "heap-hooks"))]
-        "help" => println!(
-            "[DBGCON] cmds: tap <x> <y> | swipe up|down|left|right | launch <idx> | home | state | perf | beep | chime | ping{HELP_HTTPS}"
-        ),
-        _ => println!("[DBGCON] err unknown: {}", cmd),
+        "help" => {
+            let _ = write!(
+                out,
+                "[DBGCON] cmds: tap <x> <y> | swipe up|down|left|right | launch <idx> | home | state | perf | beep | chime | logs | ping{HELP_HTTPS}"
+            );
+        }
+        _ => {
+            let _ = write!(out, "[DBGCON] err unknown: {}", cmd);
+        }
     }
 }
 
-/// Copy the ring out under a short critical section, then format + emit one line
+/// Copy the ring out under a short critical section, then format into `out`
 /// OUTSIDE the CS (never hold interrupts off across a whole TX FIFO drain).
-fn report_perf() {
+fn report_perf(out: &mut heapless::String<REPLY_CAP>) {
     let (samples, count) = critical_section::with(|cs| {
         let r = PERF.borrow(cs).borrow();
         let n = core::cmp::min(r.count as usize, PERF_N);
@@ -633,7 +1149,6 @@ fn report_perf() {
     let n = core::cmp::min(count as usize, PERF_N);
     let mut max = 0u32;
     let mut sum: u64 = 0;
-    let mut out: heapless::String<384> = heapless::String::new();
     let _ = write!(out, "[DBGCON] perf count={} n={} frames_us=[", count, n);
     for (i, &v) in samples.iter().take(n).enumerate() {
         max = max.max(v);
@@ -653,7 +1168,6 @@ fn report_perf() {
         "] max_us={} avg_us={} arm_max_us={} arm_over10ms={}",
         max, avg, arm_max, arm_over
     );
-    println!("{}", out);
 }
 
 fn dir_name(d: SwipeDirection) -> &'static str {

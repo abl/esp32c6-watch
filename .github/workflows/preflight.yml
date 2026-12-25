@@ -8,7 +8,7 @@ name: preflight
 # building that combination can. The #67 merge resolution silently dropped a
 # function `voice_tts` calls twice and nothing noticed.
 #
-# Both jobs run `tools/preflight.sh`, the SAME script used locally, so the gate
+# All jobs run `tools/preflight.sh`, the SAME script used locally, so the gate
 # cannot drift between a developer's machine and CI. Everything asserted — the
 # link combos, the boot-time stack floor, the ROM ceiling — lives there together
 # with the reasoning; this file only supplies a toolchain and the fan-out.
@@ -32,12 +32,16 @@ jobs:
   host-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # rust-toolchain.toml pins `components = ["rust-src"]` and
+    # `targets = ["riscv32imac-unknown-none-elf"]` for firmware builds. Setting
+    # RUSTUP_TOOLCHAIN=stable overrides rust-toolchain.toml (same stable channel,
+    # host target only) so rustup does not download rust-src or the RISC-V target
+    # in this pure-host job.
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rust-src
-          targets: riscv32imac-unknown-none-elf
       - uses: Swatinem/rust-cache@v2
       - name: Write .cargo/config.toml
         run: |
@@ -60,10 +64,59 @@ jobs:
       - name: Host crate tests
         run: tools/preflight.sh --tests-only
 
-  # One full fat-LTO link per combination, IN PARALLEL. Sequentially this would
-  # be hopeless: firmware.yml allows 30 minutes for a single build, so four in a
-  # row would exceed any reasonable timeout. Each matrix leg also asserts its own
-  # stack/ROM budget, so a combo that links but overruns a ceiling still fails.
+  # Fast cross-target compile check across ALL distinct feature combinations
+  # (including solo `story`), catching feature-flag compile rot well before the
+  # fat-LTO link legs finish.
+  feature-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+          targets: riscv32imac-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: feature-check
+      - name: Write .cargo/config.toml
+        run: |
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'EOF'
+          [build]
+          target = "riscv32imac-unknown-none-elf"
+          rustflags = ["-C", "force-frame-pointers"]
+
+          [env]
+          ESP_LOG = "info"
+          WIFI_SSID = "ci-preflight"
+          WIFI_PASS = "ci-placeholder-not-a-secret"
+          MQTT_BROKER = "10.0.0.1:1883"
+          MQTT_USER = "ci"
+          MQTT_PASS = "ci-placeholder-not-a-secret"
+          HA_HTTP = "10.0.0.1:8124"
+          OTA_URL = "http://10.0.0.1:8000/watch.bin"
+          LLM_HOST = "llm.example.com"
+          BIFROST_API_KEY = "ci-placeholder-not-a-secret"
+          EOF
+      - name: Install mbedTLS build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake ninja-build
+      - name: Check all distinct feature combos
+        run: tools/preflight.sh --skip-tests --check-only
+
+  # One full fat-LTO link per distinct combination, IN PARALLEL. Sequentially
+  # this would be hopeless: firmware.yml allows 30 minutes for a single build,
+  # so four in a row would exceed any reasonable timeout. Each matrix leg also
+  # asserts its own stack/ROM budget, so a combo that links but overruns a
+  # ceiling still fails.
+  #
+  # `tts` is already in `default` (2026-07-29), so the former `tts` and
+  # `tts,debug-console` legs were literal duplicates of `default` and
+  # `debug-console`. Replacing them with `story,debug-console` (tightest stack
+  # margin) and `heap-hooks,heap-forensics` (diagnostic composition) keeps the
+  # same 4 parallel legs with zero redundancy and real budget coverage.
   link:
     runs-on: ubuntu-latest
     # MEASURED, not estimated: the first cold run (no cache) took 3.9-4.5 min per
@@ -74,7 +127,7 @@ jobs:
     strategy:
       fail-fast: false # one broken combo must not hide the state of the others
       matrix:
-        features: ["default", "debug-console", "tts", "tts,debug-console"]
+        features: ["default", "debug-console", "story,debug-console", "heap-hooks,heap-forensics"]
     name: link (${{ matrix.features }})
     steps:
       - uses: actions/checkout@v7

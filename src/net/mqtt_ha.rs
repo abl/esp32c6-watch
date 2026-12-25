@@ -87,6 +87,8 @@ pub async fn publish_burst(stack: Stack<'static>, batt_pct: u8) {
         match with_timeout(budget, burst(stack, batt_pct, off_channel)).await {
             Ok(Ok(())) => {
                 println!("[MQTT] published");
+                #[cfg(feature = "debug-console")]
+                crate::debug_console::log_line("[MQTT] published");
                 return;
             }
             Ok(Err(reason)) => {
@@ -97,10 +99,14 @@ pub async fn publish_burst(stack: Stack<'static>, batt_pct: u8) {
                     continue;
                 }
                 println!("[MQTT] failed: {reason}");
+                #[cfg(feature = "debug-console")]
+                crate::debug_console::log_fmt(format_args!("[MQTT] failed: {reason}"));
                 return;
             }
             Err(_) => {
                 println!("[MQTT] failed: timeout (12s, outer backstop)");
+                #[cfg(feature = "debug-console")]
+                crate::debug_console::log_line("[MQTT] failed: timeout (12s, outer backstop)");
                 return;
             }
         }
@@ -243,6 +249,17 @@ async fn burst(
     let mut num = [0u8; 20];
     let uptime = fmt_u64(Instant::now().as_secs(), &mut num);
     publish(&mut socket, uptime_topic.as_str(), uptime, false).await?;
+
+    // Piggyback the retained WiFi debug endpoint on the existing MQTT burst
+    // connection when `debug-console` has a token baked in.
+    #[cfg(feature = "debug-console")]
+    if crate::debug_console::has_tcp_token() {
+        if let Some(c) = stack.config_v4() {
+            let ip = c.address.address().octets();
+            let (topic, payload) = format_debug_endpoint(Some(ip));
+            let _ = publish(&mut socket, topic.as_str(), payload.as_bytes(), true).await;
+        }
+    }
 
     // Push-OTA window: SUBSCRIBE the retained announce topic and linger
     // ANNOUNCE_WAIT for the broker's immediate retained delivery. Placed after
@@ -497,4 +514,126 @@ fn fmt_u64(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
         }
     }
     &buf[i..]
+}
+
+#[cfg(feature = "debug-console")]
+fn format_debug_endpoint(ip: Option<[u8; 4]>) -> (heapless::String<48>, heapless::String<24>) {
+    use core::fmt::Write as _;
+    let sigil = crate::net::sigil::get().sigil.as_str();
+    let mut topic: heapless::String<48> = heapless::String::new();
+    let _ = write!(topic, "watch/{sigil}/debug/endpoint");
+    let mut payload: heapless::String<24> = heapless::String::new();
+    if let Some([a, b, c, d]) = ip {
+        let _ = write!(
+            payload,
+            "{a}.{b}.{c}.{d}:{}",
+            crate::debug_console::DEBUG_TCP_PORT
+        );
+    }
+    (topic, payload)
+}
+
+/// Publish (or clear when `ip` is `None`) the retained WiFi debug endpoint
+/// `watch/<sigil>/debug/endpoint` = `<ip>:5555` (empty payload clears the
+/// retained topic on clean WiFi disconnect).
+///
+/// Uses a distinct client-id (`smolwatch-<sigil>-dbg`) so it never evicts an
+/// active climate session or telemetry burst on the broker.
+#[cfg(feature = "debug-console")]
+pub async fn publish_debug_endpoint(stack: Stack<'static>, ip: Option<[u8; 4]>) -> bool {
+    if option_env!("MQTT_BROKER").is_none() || !crate::debug_console::has_tcp_token() {
+        return false;
+    }
+    let off_channel = off_mesh_channel();
+    let budget = if off_channel {
+        Duration::from_secs(18)
+    } else {
+        Duration::from_secs(8)
+    };
+    let (topic, payload) = format_debug_endpoint(ip);
+    match with_timeout(
+        budget,
+        publish_single_retained(stack, topic.as_str(), payload.as_bytes(), off_channel),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            if payload.is_empty() {
+                crate::debug_console::log_println(format_args!(
+                    "[DBGCON-TCP] mqtt endpoint {topic} cleared"
+                ));
+            } else {
+                crate::debug_console::log_println(format_args!(
+                    "[DBGCON-TCP] mqtt endpoint {topic} = {payload}"
+                ));
+            }
+            true
+        }
+        Ok(Err(reason)) => {
+            crate::debug_console::log_println(format_args!(
+                "[DBGCON-TCP] mqtt endpoint publish failed: {reason}"
+            ));
+            false
+        }
+        Err(_) => {
+            crate::debug_console::log_println(format_args!(
+                "[DBGCON-TCP] mqtt endpoint publish timeout"
+            ));
+            false
+        }
+    }
+}
+
+#[cfg(feature = "debug-console")]
+async fn publish_single_retained(
+    stack: Stack<'static>,
+    topic: &str,
+    payload: &[u8],
+    off_channel: bool,
+) -> Result<(), &'static str> {
+    let connect_to = if off_channel {
+        CONNECT_TIMEOUT_OFFCH
+    } else {
+        CONNECT_TIMEOUT
+    };
+    let handshake_to = if off_channel {
+        HANDSHAKE_TIMEOUT_OFFCH
+    } else {
+        HANDSHAKE_TIMEOUT
+    };
+    let (broker_ip, port) = parse_broker(BROKER).ok_or("bad MQTT_BROKER (want ip:port)")?;
+
+    let mut rx_buf = [0u8; 128];
+    let mut tx_buf = [0u8; 256];
+    let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
+    socket.set_timeout(Some(handshake_to));
+
+    match with_timeout(connect_to, socket.connect((broker_ip, port))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err("tcp connect"),
+        Err(_) => return Err("tcp connect: timeout"),
+    }
+
+    let mut client_id: heapless::String<CLIENT_ID_CAP> = heapless::String::new();
+    let _ = client_id.push_str(CLIENT_ID_PREFIX);
+    let _ = client_id.push_str(crate::net::sigil::get().sigil.as_str());
+    let _ = client_id.push_str("-dbg");
+    let mut pkt: Vec<u8, PKT_CAP> = Vec::new();
+    build_connect(&mut pkt, client_id.as_str())?;
+    write_all(&mut socket, &pkt).await?;
+
+    let mut ack = [0u8; 4];
+    read_exact(&mut socket, &mut ack).await?;
+    if ack[0] != 0x20 || ack[1] != 0x02 {
+        return Err("bad CONNACK");
+    }
+    if ack[3] != 0x00 {
+        return Err("broker refused connection");
+    }
+
+    publish(&mut socket, topic, payload, true).await?;
+    write_all(&mut socket, &[0xE0, 0x00]).await?;
+    socket.flush().await.map_err(|_| "tcp flush")?;
+    socket.close();
+    Ok(())
 }

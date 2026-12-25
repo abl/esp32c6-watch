@@ -707,6 +707,9 @@ struct St {
     no_lease_since: Option<Instant>,
     /// #108: probe the LAN once on the next ready edge.
     probe_pending: bool,
+    /// Last IPv4 published to retained `watch/<sigil>/debug/endpoint`.
+    #[cfg(feature = "debug-console")]
+    debug_ep_ip: Option<[u8; 4]>,
 }
 
 impl St {
@@ -835,12 +838,20 @@ pub async fn net_task(
         assoc_ch: 0,
         no_lease_since: None,
         probe_pending: false,
+        #[cfg(feature = "debug-console")]
+        debug_ep_ip: None,
     };
     println!(
         "[NET] task up (holds {:#04x}, creds={})",
         st.holds,
         st.has_creds()
     );
+    #[cfg(feature = "debug-console")]
+    crate::debug_console::log_fmt(format_args!(
+        "[NET] task up (holds {:#04x}, creds={})",
+        st.holds,
+        st.has_creds()
+    ));
 
     let mut pending_cmd: Option<NetCmd> = None;
     loop {
@@ -895,9 +906,16 @@ pub async fn net_task(
         // --- One action per iteration --------------------------------------
         if st.creds_dirty {
             if st.connected {
+                #[cfg(feature = "debug-console")]
+                if st.debug_ep_ip.is_some() && stack.config_v4().is_some() {
+                    let _ = crate::net::mqtt_ha::publish_debug_endpoint(stack, None).await;
+                    st.debug_ep_ip = None;
+                }
                 let _ = controller.disconnect_async().await;
                 st.connected = false;
                 println!("[WIFI] disconnected (new credentials)");
+                #[cfg(feature = "debug-console")]
+                crate::debug_console::log_line("[WIFI] disconnected (new credentials)");
             }
             st.creds_dirty = !apply_station_config(&mut controller, &mut st);
             if st.creds_dirty {
@@ -941,14 +959,25 @@ pub async fn net_task(
             continue;
         }
         if !st.assoc_want() && st.connected {
+            #[cfg(feature = "debug-console")]
+            if st.debug_ep_ip.is_some() && stack.config_v4().is_some() {
+                let _ = crate::net::mqtt_ha::publish_debug_endpoint(stack, None).await;
+                st.debug_ep_ip = None;
+            }
             let _ = controller.disconnect_async().await;
             println!("[WIFI] disconnected");
+            #[cfg(feature = "debug-console")]
+            crate::debug_console::log_line("[WIFI] disconnected");
             st.connected = false;
             continue;
         }
         let ready_now = st.connected && stack.config_v4().is_some();
         if !ready_now {
             st.was_ready = false;
+            #[cfg(feature = "debug-console")]
+            {
+                st.debug_ep_ip = None;
+            }
         }
         // #108 lease deadline: associated with no lease for LEASE_TIMEOUT is a failed attempt on that
         // BSSID, not an indefinite wait (#89's `associated` with no `ready` after it).
@@ -984,6 +1013,11 @@ pub async fn net_task(
                 if let Some(c) = stack.config_v4() {
                     let o = c.address.address().octets();
                     println!("[WIFI] ready: ipv4 {}.{}.{}.{}", o[0], o[1], o[2], o[3]);
+                    #[cfg(feature = "debug-console")]
+                    crate::debug_console::log_fmt(format_args!(
+                        "[WIFI] ready: ipv4 {}.{}.{}.{}",
+                        o[0], o[1], o[2], o[3]
+                    ));
                 }
                 st.next_announce = Instant::now() + ANNOUNCE_EDGE_DELAY;
                 st.probe_pending = true;
@@ -993,6 +1027,17 @@ pub async fn net_task(
                 st.probe_pending = false;
                 if probe_and_judge(&mut controller, &mut st, stack).await {
                     continue;
+                }
+            }
+            // WiFi debug channel discovery: publish retained
+            // `watch/<sigil>/debug/endpoint` = `<ip>:5555` whenever IPv4 comes
+            // up or changes (only when a debug token is baked in).
+            #[cfg(feature = "debug-console")]
+            if crate::debug_console::has_tcp_token() {
+                let cur_ip = stack.config_v4().map(|c| c.address.address().octets());
+                if cur_ip.is_some() && cur_ip != st.debug_ep_ip {
+                    let _ = crate::net::mqtt_ha::publish_debug_endpoint(stack, cur_ip).await;
+                    st.debug_ep_ip = cur_ip;
                 }
             }
             // OTA owns the window (old executor ran it ahead of the mesh
@@ -1763,6 +1808,8 @@ async fn run_burst(
             crate::net::tls::set_clock(unix);
             post_ntp(unix);
             println!("[NTP] unix={unix} - posted to main (RTC + mesh authority)");
+            #[cfg(feature = "debug-console")]
+            crate::debug_console::log_fmt(format_args!("[NTP] unix={unix}"));
             // MQTT burst to Home Assistant while the window is open.
             // Fire-and-forget, internally bounded (~5 s worst case).
             let batt = crate::peripherals::ble::BATTERY_PERCENT.load(Ordering::Relaxed);
@@ -1889,6 +1936,8 @@ async fn idle_wait(controller: &WifiController<'static>, st: &St) -> Option<NetC
             Either3::First(cmd) => Some(cmd),
             Either3::Second(_) => {
                 println!("[WIFI] link lost - will reconnect");
+                #[cfg(feature = "debug-console")]
+                crate::debug_console::log_line("[WIFI] link lost - will reconnect");
                 None
             }
             Either3::Third(()) => None,

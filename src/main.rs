@@ -1240,6 +1240,8 @@ async fn main(_spawner: Spawner) -> ! {
         #[cfg(not(feature = "board-waveshare-c6"))]
         const STACK_FLOOR: usize = 70 * 1024; // PROVISIONAL — see BOARD SPLIT
         println!("[STACK] gap = {} B ({} KB)", gap, gap / 1024);
+        #[cfg(feature = "debug-console")]
+        debug_console::log_fmt(format_args!("[STACK] gap = {} B ({} KB)", gap, gap / 1024));
         assert!(
             gap >= STACK_FLOOR,
             "stack gap {} B < {} B floor — new .bss ate the stack (see #59); trim \
@@ -2135,6 +2137,13 @@ async fn main(_spawner: Spawner) -> ! {
         node_id,
         if watch_cfg.node_id == 42 { "mac-derived" } else { "config" },
     );
+    #[cfg(feature = "debug-console")]
+    debug_console::log_fmt(format_args!(
+        "[SIGIL] {} (node id {}, {})",
+        sigil.sigil.as_str(),
+        node_id,
+        if watch_cfg.node_id == 42 { "mac-derived" } else { "config" },
+    ));
     let mut wifi_has_creds = !watch_cfg.ssid.is_empty();
     if !wifi_has_creds {
         println!("[WIFI] no credentials - set them in Settings");
@@ -2159,7 +2168,13 @@ async fn main(_spawner: Spawner) -> ! {
     // drops the old socket before making the next. net/tls.rs allows one
     // connection in total, but calling it from anywhere other than net_task would
     // be a 6th socket in the overlap above, so that needs a 6th slot first.
-    static RESOURCES: StaticCell<embassy_net::StackResources<5>> = StaticCell::new();
+    // 5 sockets in default builds (6 with `debug-console`, adding one slot for
+    // the WiFi debug TCP listener on port 5555).
+    #[cfg(feature = "debug-console")]
+    const STACK_SOCKETS: usize = 6;
+    #[cfg(not(feature = "debug-console"))]
+    const STACK_SOCKETS: usize = 5;
+    static RESOURCES: StaticCell<embassy_net::StackResources<STACK_SOCKETS>> = StaticCell::new();
     // Seeds the first TCP source port and the ISNs, so it must differ on every
     // boot. A constant made each boot replay the same ports: the weather fetch
     // always reused the 4-tuple of the previous boot's dead connection, where
@@ -2191,6 +2206,11 @@ async fn main(_spawner: Spawner) -> ! {
         )
         .expect("net_task token"),
     );
+
+    // WiFi debug-console TCP server (feature `debug-console`, port 5555).
+    // Fails closed immediately if WATCH_DEBUG_TOKEN / WATCH_HA_TOKEN are unset.
+    #[cfg(feature = "debug-console")]
+    _spawner.spawn(debug_console::debug_tcp_task(stack).expect("debug_tcp_task token"));
 
     // #58: HA climate session infrastructure. The session runs in its own task
     // (holds WiFi while the Climate screen is open); main.rs drives it via the
@@ -3264,6 +3284,18 @@ async fn main(_spawner: Spawner) -> ! {
                 psram_free,
                 mb_global,
             );
+            #[cfg(feature = "debug-console")]
+            debug_console::log_fmt(format_args!(
+                "[LOOP] beat={} up={}s heap={} low={} main={} recl={} psram={} maxblk={}",
+                loop_beats,
+                now.as_secs(),
+                heap_now,
+                heap_low,
+                region_free(RGN_MAIN),
+                region_free(RGN_RECL),
+                psram_free,
+                mb_global,
+            ));
             // Pooled scene-vector capacities (#75). The vector that GROWS is the one
             // whose doubling can fail, and capacity is the only unambiguous way to
             // name it: `RenderState` and `SceneTexture` are both 28 B, so a byte
@@ -3314,6 +3346,11 @@ async fn main(_spawner: Spawner) -> ! {
                 "[POOL] items={ci} tex={ct} rr={cr} state={cs} next={next} \
                  main_low={main_low} maxblk_main={mb_main}"
             );
+            #[cfg(feature = "debug-console")]
+            debug_console::log_fmt(format_args!(
+                "[POOL] items={ci} tex={ct} rr={cr} state={cs} next={next} \
+                 main_low={main_low} maxblk_main={mb_main}"
+            ));
             // MAIN-POOL DANGER LINE (#75).
             //
             // ⚠️ SUPERSEDED BY MEASUREMENT, kept because its reasoning is instructive

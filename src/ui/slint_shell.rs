@@ -23,7 +23,7 @@ use crate::peripherals::rtc::DateTime;
 use crate::peripherals::touch::{SwipeDirection, TouchPoint};
 use crate::ui::slint_platform::{init_platform, TwoLineFlusher, HEIGHT, WIDTH};
 
-slint::include_modules!(); // WatchShell, PeerRow
+pub use watch_ui::*; // WatchShell, PeerRow
 
 /// Carousel page indices — MUST match the page order in ui/slint/shell.slint.
 pub const PAGE_CLOCK: i32 = 0;

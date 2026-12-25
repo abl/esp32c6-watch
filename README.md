@@ -104,7 +104,7 @@ cp .cargo/config.example.toml .cargo/config.toml
 #        WIFI_PASS = "YourPassword"
 
 # 3. Build the release firmware
-cargo build --release
+cargo build --release --bin esp32c6-watch
 
 # 4. Flash + monitor
 #    --partition-table is REQUIRED: without it espflash writes its default
@@ -115,7 +115,22 @@ espflash flash --monitor --chip esp32c6 --flash-size 16mb \
   target/riscv32imac-unknown-none-elf/release/esp32c6-watch
 ```
 
-The `.cargo/config.example.toml` sets `espflash flash --monitor --chip esp32c6` as the cargo runner, so **`cargo run --release`** builds and flashes in one step.
+The `.cargo/config.example.toml` sets `espflash flash --monitor --chip esp32c6` as the cargo runner, so **`cargo run --release --bin esp32c6-watch`** builds and flashes in one step.
+
+### Fast iteration
+
+Full `--release` builds use fat LTO (`codegen-units = 1`), which is ideal for shipping images but slow during edit-compile-test loops. For day-to-day work:
+
+- **Worktree setup & shared build cache (`tools/worktree-setup.sh`)** — copies gitignored `.cargo/config.toml` from your main checkout into a new git worktree, audits required/optional tools (`llvm@22`, `cmake`, `ninja`, `espflash`, `gawk`, `sccache`), and prints shell exports for a shared `CARGO_TARGET_DIR` (`~/.cache/esp32c6-watch-target`) and `sccache` so `esp-hal`, `esp-radio`, `slint`, and `mbedtls-rs` compile once across worktrees.
+- **Inner-loop wrapper (`tools/dev.sh`)** — automatically wires up `llvm@22`, shared `CARGO_TARGET_DIR`, and `sccache`, and builds with the fast incremental `dev-flash` profile:
+  ```sh
+  tools/dev.sh check                          # fast type-check (default)
+  tools/dev.sh build                          # incremental dev-flash build
+  tools/dev.sh flash --no-https               # skip mbedTLS C build (UI/games/mesh/BLE)
+  tools/dev.sh flash --debug-console          # enable serial/WiFi UI-automation console
+  tools/dev.sh release                        # fat-LTO shipping build
+  ```
+- **Desktop Slint UI simulator (`tools/sim/run.sh`)** — runs the Slint watchface shell natively on your desktop so UI layouts, themes, and interactions can be iterated on without flashing hardware.
 
 ## Project layout
 

@@ -2546,7 +2546,6 @@ dependencies = [
  "sha2 0.10.9",
  "sigil-id",
  "slint",
- "slint-build",
  "static_cell",
  "story-proto",
  "stt-proto",
@@ -2554,6 +2553,7 @@ dependencies = [
  "trouble-host",
  "tts-proto",
  "u8g2-fonts",
+ "watch-ui",
  "wifi-list",
  "wled-wizmote",
 ]
@@ -7430,6 +7430,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1b4cb0cc549fcf58d7dfc081778139b3d283a081644e833e84682ad71cea24"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "watch-ui"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
 ]
 
 [[package]]

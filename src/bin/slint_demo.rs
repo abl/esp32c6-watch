@@ -105,8 +105,8 @@ use crate::peripherals::touch::{Ft3168Touch, SwipeDirection};
 use crate::ui::slint_platform::{init_platform, TwoLineFlusher, WIDTH};
 
 // Pulls in the `WatchShell` component compiled by slint-build from
-// ui/slint/shell.slint (see build.rs).
-slint::include_modules!();
+// ui/slint/shell.slint (see crates/watch-ui/build.rs).
+use watch_ui::*;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
