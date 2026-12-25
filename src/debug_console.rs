@@ -252,6 +252,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub const ARM_BUDGET_US: u32 = 10_000;
 
 /// Worst loop-body duration since the last `perf` read (µs).
+/// `stt <ms>`: a pretend hold of the talk button. 0 = none.
+pub static STT_HOLD_MS: AtomicU32 = AtomicU32::new(0);
 static ARM_MAX_US: AtomicU32 = AtomicU32::new(0);
 /// Bodies over [`ARM_BUDGET_US`] since the last `perf` read.
 static ARM_OVER_BUDGET: AtomicU32 = AtomicU32::new(0);
@@ -537,6 +539,15 @@ fn handle_line(bytes: &[u8]) {
             let _ = queue(Inject::Touch { point: None, swipe: None, start_y: 0, tap: false });
             println!("[DBGCON] ok chime sent={} first={}B err={}", sent, n, err);
         }
+        #[cfg(feature = "https")]
+        // On the Voice screen: as if the button were held for this long.
+        "stt" => match it.next().and_then(|v| v.parse::<u32>().ok()) {
+            Some(ms @ 1..=20_000) => {
+                STT_HOLD_MS.store(ms, Ordering::Relaxed);
+                println!("[DBGCON] ok stt {ms}");
+            }
+            _ => println!("[DBGCON] err usage: stt <ms>"),
+        },
         #[cfg(feature = "https")]
         "https" => {
             use crate::net::{net_task, tls};

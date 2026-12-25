@@ -1,0 +1,9 @@
+[package]
+name = "stt-proto"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std client side of a speech-to-text WebSocket: frames out, incremental frames in, and the transcript out of Deepgram's JSON. Host-unit-testable; no esp-hal deps."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+heapless = "0.9"

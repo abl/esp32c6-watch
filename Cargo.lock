@@ -2548,6 +2548,7 @@ dependencies = [
  "slint-build",
  "static_cell",
  "story-proto",
+ "stt-proto",
  "tls-core",
  "trouble-host",
  "tts-proto",
@@ -6579,6 +6580,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "stt-proto"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.3",
 ]
 
 [[package]]

@@ -23,6 +23,10 @@ guard, and the weather fetch fix, all below); fold into the next release heading
     and drops audio (esp-hal #6590).
   - **OTA writes use whole-partition grants** checked by `flash-guard::check_partition` (#55).
   - **CYD-C5 main heap 96 -> 90 KB** to keep its stack above the floor. The S3 board is type-checked only.
+- **Speech to text without the bridge.** Hold-to-talk on the Voice screen now streams straight to Deepgram
+  over a secure WebSocket. The screen says "connecting" until it is ready (about 1 s on the first press,
+  0.1-0.6 s after that), then "listening". Needs `DEEPGRAM_API_KEY` at build time; without it the bridge
+  is used as before.
 - **WiFi networks from the cloud.** The watch fetches a list of networks over HTTPS at every time sync,
   saves it, and joins the strongest one when its own saved network is missing or refuses it. The list is
   edited on a web page behind Cloudflare Access (`cloud/wifi-list`). Open networks now join as well.

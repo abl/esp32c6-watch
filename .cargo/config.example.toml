@@ -25,3 +25,4 @@ target = "riscv32imac-unknown-none-elf"
 # Keys end up readable in the firmware image. Never share an ELF or .bin built with them.
 #   WIFI_LIST_HOST="..."    # cloud/wifi-list; leave both out to use only the saved network
 #   WIFI_LIST_TOKEN="..."
+#   DEEPGRAM_API_KEY="..."  # speech to text on the Voice screen; leave out to use the bridge

@@ -5145,6 +5145,11 @@ async fn main(_spawner: Spawner) -> ! {
                     };
                     if crate::net::net_task::send(cmd) {
                         voice_hold_up = voice_want;
+                        // The saved TLS session would keep games from starting.
+                        #[cfg(feature = "https")]
+                        if !voice_want {
+                            crate::net::tls::release();
+                        }
                     }
                 }
                 if climate_session_want {
@@ -5507,6 +5512,12 @@ async fn main(_spawner: Spawner) -> ! {
                 // flushes the final HTTP chunk, and does the STT round-trip. `select`
                 // would cancel that mid-flush and drop the transcript.
                 let voice_pressed = shell.req.voice_ptt_pressed.take();
+                #[cfg(feature = "debug-console")]
+                let pretend_hold =
+                    debug_console::STT_HOLD_MS.swap(0, core::sync::atomic::Ordering::Relaxed);
+                #[cfg(not(feature = "debug-console"))]
+                let pretend_hold = 0u32;
+                let voice_pressed = voice_pressed || pretend_hold > 0;
                 let _ = shell.req.voice_ptt_released.take();
                 // STT needs WiFi associated AND DHCP landed. A press before
                 // that no longer drops (#22 press-once): it LATCHES — the
@@ -5567,13 +5578,34 @@ async fn main(_spawner: Spawner) -> ! {
                     // Mic is the ES7210 (inited at boot + kept alive); just arm the gate.
                     // Flush stale chunks + reset the live level so the meter starts low.
                     let rx = MIC_CH.receiver();
-                    while rx.try_receive().is_ok() {}
-                    mic_capture::MIC_LEVEL.store(mic_dsp::DBFS_FLOOR as i32, Ordering::Relaxed);
-                    mic_capture::RECORDING.store(true, Ordering::Relaxed);
-                    shell.set_voice_state(1); // listening
+                    let start_mic = || {
+                        while rx.try_receive().is_ok() {}
+                        mic_capture::MIC_LEVEL.store(mic_dsp::DBFS_FLOOR as i32, Ordering::Relaxed);
+                        mic_capture::RECORDING.store(true, Ordering::Relaxed);
+                    };
+                    // Deepgram directly, or the bridge in builds without its key. Deepgram
+                    // connects first and records after (see net/deepgram.rs), so the mic
+                    // starts in the monitor below; the bridge records at once.
+                    #[cfg(feature = "https")]
+                    use crate::net::deepgram::{self, Phase};
+                    #[cfg(feature = "https")]
+                    let phase = core::cell::Cell::new(if deepgram::enabled() {
+                        Phase::Connecting
+                    } else {
+                        Phase::Recording
+                    });
+                    #[cfg(feature = "https")]
+                    let direct = deepgram::enabled();
+                    #[cfg(not(feature = "https"))]
+                    let direct = false;
+                    if !direct {
+                        start_mic();
+                    }
+                    shell.set_voice_state(if direct { 5 } else { 1 }); // connecting / listening
                     shell.set_voice_level(0.0);
-                    shell.render(&mut display); // paint LISTENING ONCE (no repaint during the hold)
+                    shell.render(&mut display); // paint once (no repaint while recording)
                     let mut src = mic_capture::MicPcmSource::new(rx);
+                    let held_since = Instant::now();
 
                     // ONE monitor future runs alongside the stream during the hold. It does
                     // NOT render (see below) — its only jobs are release-detection + peak-track:
@@ -5590,6 +5622,19 @@ async fn main(_spawner: Spawner) -> ! {
                         let mut peak_dbfs = i32::MIN;
                         let mut ticks: u32 = 0;
                         loop {
+                            #[cfg(feature = "https")]
+                            match phase.get() {
+                                Phase::Over => break, // failed: nothing left to wait for
+                                Phase::Ready => {
+                                    // Paint first: it would starve the running capture.
+                                    shell.set_voice_state(1); // listening
+                                    shell.render(&mut display);
+                                    start_mic();
+                                    phase.set(Phase::Recording);
+                                    ticks = 0;
+                                }
+                                _ => {}
+                            }
                             // Track the loudest window (for the "too quiet" heuristic).
                             // CRITICAL: do NOT render here. Painting the Slint scene blocks
                             // the single-threaded executor for ~tens of ms, starving the
@@ -5599,11 +5644,15 @@ async fn main(_spawner: Spawner) -> ! {
                             // capture stays clean and full-length. (A live bar can return
                             // later once capture runs in its own task, not parked here.)
                             let dbfs = mic_capture::MIC_LEVEL.load(Ordering::Relaxed);
-                            if dbfs > peak_dbfs {
+                            if dbfs > peak_dbfs && mic_capture::RECORDING.load(Ordering::Relaxed) {
                                 peak_dbfs = dbfs;
                             }
                             // Authoritative finger-present via I2C (fingers == 0 ⇒ up).
-                            let finger_down = matches!(touch.read(), Ok(Some(_)));
+                            let finger_down = if pretend_hold > 0 {
+                                held_since.elapsed().as_millis() < u64::from(pretend_hold)
+                            } else {
+                                matches!(touch.read(), Ok(Some(_)))
+                            };
                             if finger_down {
                                 up = 0;
                             } else {
@@ -5619,11 +5668,26 @@ async fn main(_spawner: Spawner) -> ! {
                             Timer::after(Duration::from_millis(60)).await;
                         }
                         mic_capture::RECORDING.store(false, Ordering::Relaxed);
+                        #[cfg(feature = "https")]
+                        if phase.get() == Phase::Connecting || phase.get() == Phase::Ready {
+                            phase.set(Phase::Cancelled); // let go too early
+                        }
                         shell.set_voice_state(2); // transcribing (STT round-trip in flight)
                         shell.render(&mut display); // one render AFTER release (capture done → safe)
                         peak_dbfs
                     };
 
+                    #[cfg(feature = "https")]
+                    let (result, peak_dbfs) = if direct {
+                        // On the heap: in this task's future it would cost static RAM.
+                        match crate::net::https::try_pin(deepgram::utterance(stack, &mut src, &phase)) {
+                            Some(utterance) => join(utterance, monitor).await,
+                            None => (Err("Out of memory - close a game"), 0),
+                        }
+                    } else {
+                        join(voice_stt::stream_utterance(stack, &mut src), monitor).await
+                    };
+                    #[cfg(not(feature = "https"))]
                     let (result, peak_dbfs) =
                         join(voice_stt::stream_utterance(stack, &mut src), monitor).await;
 
@@ -5638,6 +5702,8 @@ async fn main(_spawner: Spawner) -> ! {
                     debug_console::arm_exempt();
 
                     match result {
+                        // Let go before it was ready: back to "Hold to talk".
+                        Ok(t) if t.is_empty() && peak_dbfs == i32::MIN => shell.set_voice_state(0),
                         Ok(t) if !t.is_empty() => {
                             shell.set_voice_transcript(t.as_str());
                             shell.set_voice_state(3); // result

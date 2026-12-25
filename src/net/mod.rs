@@ -20,6 +20,9 @@ pub mod names;
 // OTA). Spawned from main.rs; commands in via `net_task::send`, state out via
 // `net_task::snapshot` + NET_WAKE.
 pub mod net_task;
+// Speech to text without the bridge (`voice_stt`).
+#[cfg(feature = "https")]
+pub mod deepgram;
 // The list of WiFi networks kept in the cloud (cloud/wifi-list), and choosing from it.
 #[cfg(feature = "https")]
 pub mod wifi_list;

@@ -67,6 +67,9 @@ const RESET_TIMEOUT: Duration = Duration::from_millis(200);
 /// Socket buffers, taken from the connection's block.
 const RX_LEN: usize = 4096;
 const TX_LEN: usize = 2048;
+/// Deepgram gets live audio, 32 KB/s. What is on its way counts until confirmed, so this
+/// must cover the round trip: 6 KB is 190 ms.
+const TX_AUDIO: usize = 6144;
 
 /// What must stay free for the UI beside a new connection. Opening a screen took
 /// up to 24 KB of it on the watch, mostly from the main pool.
@@ -138,7 +141,7 @@ const WIFI_LIST_HOST_C: &CStr = match CStr::from_bytes_with_nul(&with_nul::<{ WI
 pub enum Host {
     /// `LLM_HOST` at build time. This repository is public, so it is not here.
     LlmGateway,
-    #[allow(dead_code)] // first used by the voice screen's speech recognition
+    /// Speech recognition (net/deepgram.rs).
     Deepgram,
     /// The WiFi list, `WIFI_LIST_HOST` at build time (`cloud/wifi-list`).
     WifiList,
@@ -180,7 +183,7 @@ impl Host {
     const fn connection_len(self) -> usize {
         match self {
             Host::LlmGateway | Host::WifiList => 34_000,
-            Host::Deepgram => 42_496,
+            Host::Deepgram => 42_496 + TX_AUDIO - TX_LEN,
         }
     }
 
@@ -635,7 +638,9 @@ async fn open(
     // Declared before the session, hence dropped after it.
     let mut buffers = [
         block.buffer(RX_LEN).ok_or(TlsError::NoMemory)?,
-        block.buffer(TX_LEN).ok_or(TlsError::NoMemory)?,
+        block
+            .buffer(if host == Host::Deepgram { TX_AUDIO } else { TX_LEN })
+            .ok_or(TlsError::NoMemory)?,
     ];
     let [rx, tx] = &mut buffers;
     // SAFETY: called once each. The socket gets the slices and goes into the
@@ -738,6 +743,11 @@ impl TlsConn<'_> {
         self.stats
     }
 
+    /// Something has arrived, so [`TlsConn::read`] will not wait for long.
+    pub fn readable(&mut self) -> bool {
+        !self.broken && self.link.session.stream().socket.can_recv()
+    }
+
     /// Reads what has arrived, waiting up to 30 s for something. `Ok(0)` means
     /// that the server ended the connection properly: nothing is missing.
     ///
@@ -756,8 +766,16 @@ impl TlsConn<'_> {
         self.judge(result, TlsError::Truncated)
     }
 
-    /// Sends all of `data`.
-    pub async fn write(&mut self, mut data: &[u8]) -> Result<(), TlsError> {
+    /// Sends all of `data`, and waits until the server has it.
+    pub async fn write(&mut self, data: &[u8]) -> Result<(), TlsError> {
+        self.stream(data).await?;
+        let result = with_timeout(IDLE_TIMEOUT, self.link.session.flush()).await;
+        self.judge(result, TlsError::Closed)
+    }
+
+    /// Hands all of `data` to the socket, which sends it by itself. For live audio:
+    /// waiting for the server's confirmation after every piece is slower than speech.
+    pub async fn stream(&mut self, mut data: &[u8]) -> Result<(), TlsError> {
         if self.broken {
             return Err(TlsError::Closed);
         }
@@ -766,8 +784,7 @@ impl TlsConn<'_> {
             let sent = self.judge(result, TlsError::Closed)?;
             data = data.get(sent..).unwrap_or(&[]);
         }
-        let result = with_timeout(IDLE_TIMEOUT, self.link.session.flush()).await;
-        self.judge(result, TlsError::Closed)
+        Ok(())
     }
 
     fn judge<T>(
