@@ -124,6 +124,23 @@ const LLM_HOST: &str = match option_env!("LLM_HOST") {
     Some(name) => name,
     None => "",
 };
+const LLM_HOST_CLOUDFLARE: bool = match option_env!("LLM_HOST_ROOT") {
+    Some(root) => {
+        let b = root.as_bytes();
+        b.len() == 10
+            && b[0] == b'c'
+            && b[1] == b'l'
+            && b[2] == b'o'
+            && b[3] == b'u'
+            && b[4] == b'd'
+            && b[5] == b'f'
+            && b[6] == b'l'
+            && b[7] == b'a'
+            && b[8] == b'r'
+            && b[9] == b'e'
+    }
+    None => false,
+};
 const LLM_HOST_C: &CStr = match CStr::from_bytes_with_nul(&with_nul::<{ LLM_HOST.len() + 1 }>(LLM_HOST)) {
     Ok(name) => name,
     Err(_) => panic!("LLM_HOST contains a NUL"),
@@ -170,7 +187,9 @@ impl Host {
     /// that cross-signs X2, freezes the UI three times as long.
     fn root(self) -> &'static [u8] {
         match self {
-            // ISRG Root X2, valid until 2040-09-17
+            // GTS Root R4 when LLM_HOST_ROOT="cloudflare" (cloud/watch-agent);
+            // otherwise ISRG Root X2, valid until 2040-09-17.
+            Host::LlmGateway if LLM_HOST_CLOUDFLARE => include_bytes!("certs/gts_root_r4.der"),
             Host::LlmGateway => include_bytes!("certs/isrg_root_x2.der"),
             // ISRG Root X1, valid until 2035-06-04
             Host::Deepgram => include_bytes!("certs/isrg_root_x1.der"),

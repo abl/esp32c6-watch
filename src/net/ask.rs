@@ -96,6 +96,7 @@ async fn ask(stack: Stack<'static>, question: &str) -> Result<Box<str>, &'static
             ("Authorization", https::AUTHORIZATION),
             ("Content-Type", "application/json"),
             ("User-Agent", "generic-client"),
+            ("X-Watch-Sigil", crate::net::sigil::get().sigil.as_str()),
         ],
         body: Some(body.as_bytes()),
         max_body: MAX_REPLY,

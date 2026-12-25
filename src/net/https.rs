@@ -193,9 +193,12 @@ pub fn try_pin<F: Future>(future: F) -> Option<Pin<Box<F>>> {
 // Proof request (`https` on the debug console)
 // ============================================================================
 
-const KEY: &str = match option_env!("BIFROST_API_KEY") {
+const KEY: &str = match option_env!("AGENT_API_KEY") {
     Some(key) => key,
-    None => "",
+    None => match option_env!("BIFROST_API_KEY") {
+        Some(key) => key,
+        None => "",
+    },
 };
 /// `Bearer <key>`, put together at build time: it is in the image anyway, and
 /// this way there is no copy of it in RAM to look after.
@@ -212,7 +215,7 @@ pub(super) const AUTHORIZATION: &str = {
     };
     match core::str::from_utf8(&BYTES) {
         Ok(text) => text,
-        Err(_) => panic!("BIFROST_API_KEY is not UTF-8"),
+        Err(_) => panic!("AGENT_API_KEY / BIFROST_API_KEY is not UTF-8"),
     }
 };
 
@@ -230,7 +233,7 @@ const PROOF_TIMEOUT: Duration = Duration::from_secs(60);
 /// prints how it went: status, size and timings, never the content.
 pub async fn proof(stack: Stack<'static>) {
     if KEY.is_empty() {
-        println!("[HTTPS] failed: BIFROST_API_KEY is not set in this build");
+        println!("[HTTPS] failed: AGENT_API_KEY / BIFROST_API_KEY is not set in this build");
         return;
     }
     let req = Request {

@@ -21,9 +21,12 @@ target = "riscv32imac-unknown-none-elf"
 #
 # On-watch HTTPS (feature `https`). Host name only: no https://, port or path. It is
 # compiled in and the certificate is checked against it. Without it `https` reports
-# "LLM_HOST is not set". The server's certificate must chain to ISRG Root X2.
-#   LLM_HOST="llm.example.com"
-#   BIFROST_API_KEY="your-gateway-key"
+# "LLM_HOST is not set". Default root is ISRG Root X2; set LLM_HOST_ROOT="cloudflare"
+# when pointing LLM_HOST at cloud/watch-agent (GTS Root R4).
+#   LLM_HOST="agent.abl.dev"
+#   LLM_HOST_ROOT="cloudflare"
+#   AGENT_API_KEY="your-watch-device-token"   # preferred over BIFROST_API_KEY
+#   BIFROST_API_KEY="your-gateway-key"        # fallback when talking directly to Bifrost
 #   LLM_MODEL="..."         # which model answers in the Ask app; default cerebras/gpt-oss-120b
 # Keys end up readable in the firmware image. Never share an ELF or .bin built with them.
 #   WIFI_LIST_HOST="..."    # cloud/wifi-list; leave both out to use only the saved network
