@@ -31,6 +31,9 @@ pub mod ask;
 // The list of WiFi networks kept in the cloud (cloud/wifi-list), and choosing from it.
 #[cfg(feature = "https")]
 pub mod wifi_list;
+// Unified HTTPS fleet sync (telemetry, notifications, cloud OTA check).
+#[cfg(feature = "https")]
+pub mod cloud_sync;
 pub mod ota_http;
 #[cfg(feature = "mesh-ota")]
 pub mod ota_mesh;

@@ -3958,25 +3958,33 @@ async fn main(_spawner: Spawner) -> ! {
                     esp_hal::system::software_reset();
                 }
                 OtaPhase::Failed { msg } => {
-                    ota_status_text = msg;
-                    shell.set_ota_status(ota_status_text);
-                    // Notification (#32): the final give-up persists in the
-                    // shade after the toast fades. ("Staged" is deliberately
-                    // NOT posted — the ring is RAM and the staged path reboots
-                    // 1.2s later.) Both old failure paths — download give-up
-                    // AND the 45s WiFi window — funnel through this one edge.
-                    crate::notify::push(crate::notify::Source::Ota, "Update failed", msg);
-                    let mut toast: heapless::String<64> = heapless::String::new();
-                    let _ = toast.push_str("Update failed: ");
-                    let _ = toast.push_str(msg);
-                    shell.set_toast(toast.as_str());
-                    toast_until = Instant::now() + Duration::from_secs(5);
-                    toast_active = true;
+                    if msg == "refused: already up to date" {
+                        ota_status_text = "Up to date";
+                        shell.set_ota_status(ota_status_text);
+                        shell.set_toast("Already up to date");
+                        toast_until = Instant::now() + Duration::from_secs(4);
+                        toast_active = true;
+                    } else {
+                        ota_status_text = msg;
+                        shell.set_ota_status(ota_status_text);
+                        // Notification (#32): the final give-up persists in the
+                        // shade after the toast fades. ("Staged" is deliberately
+                        // NOT posted — the ring is RAM and the staged path reboots
+                        // 1.2s later.) Both old failure paths — download give-up
+                        // AND the 45s WiFi window — funnel through this one edge.
+                        crate::notify::push(crate::notify::Source::Ota, "Update failed", msg);
+                        let mut toast: heapless::String<64> = heapless::String::new();
+                        let _ = toast.push_str("Update failed: ");
+                        let _ = toast.push_str(msg);
+                        shell.set_toast(toast.as_str());
+                        toast_until = Instant::now() + Duration::from_secs(5);
+                        toast_active = true;
+                    }
                     // REBOOT-with-OTA: the update this reboot queued is dead;
                     // honor the reboot now (edge-triggered, so a stale Failed
                     // from an earlier update can never false-fire).
                     if reboot_deadline.is_some() {
-                        println!("[OTA] reboot-queued update failed - rebooting anyway");
+                        println!("[OTA] reboot-queued update done ({msg}) - rebooting");
                         esp_hal::system::software_reset();
                     }
                 }
@@ -6754,8 +6762,8 @@ async fn main(_spawner: Spawner) -> ! {
                 // net_task raises the WiFi hold, runs the 45 s window and the
                 // download; the OTA render arm above paints its progress.
                 if shell.req.settings_ota.take() {
-                    if !crate::net::ota_http::URL_SET {
-                        println!("[OTA] tap: no OTA_URL baked into this build");
+                    if !crate::net::ota_http::ota_available() {
+                        println!("[OTA] tap: no OTA_URL or cloud OTA configured");
                         ota_status_text = "No OTA URL in build";
                     } else if net.ota.active() {
                         println!("[OTA] tap: update already pending");
@@ -7020,7 +7028,7 @@ async fn main(_spawner: Spawner) -> ! {
                     // OTA render arm, a Failed edge or this 6-min deadline
                     // (the download's own hard cap) reboots without it.
                     if wifi_connected
-                        && crate::net::ota_http::URL_SET
+                        && crate::net::ota_http::ota_available()
                         && !net.ota.active()
                         && crate::net::net_task::send(crate::net::net_task::NetCmd::Ota {
                             url: None,

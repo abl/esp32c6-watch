@@ -996,10 +996,16 @@ pub async fn net_task(
                 }
             }
             // OTA owns the window (old executor ran it ahead of the mesh
-            // re-pin for the same reason).
-            if st.ota.is_some() {
-                run_ota(stack, flash, &mut st).await;
-                continue;
+            // re-pin for the same reason). When using Cloudflare HTTPS OTA,
+            // let the NTP burst run first if the clock isn't set yet so TLS
+            // certificate date checks can succeed.
+            if let Some(job) = st.ota.as_ref() {
+                let wait_ntp =
+                    ota_http::uses_cloud_https(job.url.as_deref()) && !st.ntp_synced && Instant::now() >= st.next_ntp;
+                if !wait_ntp {
+                    run_ota(stack, flash, &mut st).await;
+                    continue;
+                }
             }
             // Burst on ANY association while time is unsynced (old semantics:
             // `wifi_connected && !ntp_synced` — a manual toggle after a
@@ -1031,6 +1037,11 @@ pub async fn net_task(
                 let batt =
                     crate::peripherals::ble::BATTERY_PERCENT.load(Ordering::Relaxed);
                 crate::net::mqtt_ha::publish_burst(stack, batt).await;
+                #[cfg(feature = "https")]
+                {
+                    crate::net::cloud_sync::sync(stack, batt).await;
+                    crate::net::tls::release();
+                }
                 st.next_announce = Instant::now() + ANNOUNCE_PERIOD;
                 continue;
             }
@@ -1761,8 +1772,12 @@ async fn run_burst(
                 post_weather((wx.temp_f, wx.code));
             }
             #[cfg(feature = "https")]
-            if let Some(at) = config_at {
-                crate::net::wifi_list::update(stack, flash, at).await;
+            {
+                if let Some(at) = config_at {
+                    crate::net::wifi_list::update(stack, flash, at).await;
+                }
+                crate::net::cloud_sync::sync(stack, batt).await;
+                crate::net::tls::release();
             }
             st.holds &= !(Hold::Burst.bit() | Hold::User.bit());
             println!("[NET] burst complete - wifi intent released");

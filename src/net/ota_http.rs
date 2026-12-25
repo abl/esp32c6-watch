@@ -31,7 +31,7 @@
 
 use core::cell::RefCell;
 
-use alloc::{format, vec};
+use alloc::{format, vec, vec::Vec};
 
 use embassy_net::{tcp::TcpSocket, Ipv4Address, Stack};
 use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex as BlockingMutex};
@@ -52,6 +52,28 @@ pub const URL: &str = match option_env!("OTA_URL") {
 
 /// True when an explicit `OTA_URL` was baked into this build.
 pub const URL_SET: bool = option_env!("OTA_URL").is_some();
+
+/// True when Cloudflare HTTPS OTA is configured (`WIFI_LIST_HOST` + `WIFI_LIST_TOKEN`).
+pub fn cloud_configured() -> bool {
+    #[cfg(feature = "https")]
+    {
+        !super::wifi_list::TOKEN.is_empty() && super::tls::Host::WifiList.name().is_some()
+    }
+    #[cfg(not(feature = "https"))]
+    {
+        false
+    }
+}
+
+/// True when either a LAN `OTA_URL` or Cloudflare HTTPS OTA is available.
+pub fn ota_available() -> bool {
+    URL_SET || cloud_configured()
+}
+
+/// True when an OTA request with `url_override` should use Cloudflare HTTPS OTA.
+pub fn uses_cloud_https(url_override: Option<&str>) -> bool {
+    url_override.is_none() && !URL_SET && cloud_configured()
+}
 
 /// Build id of the RUNNING firmware, baked at compile time via the `OTA_BUILD`
 /// env var (unix-seconds, stamped into `.cargo/config.toml [env]` by
@@ -187,6 +209,24 @@ pub fn handle_announce(payload: &[u8]) {
     PENDING_ANNOUNCE.lock(|cell| cell.borrow_mut().replace(Announce { build, url }));
 }
 
+/// Queue a zero-touch cloud OTA announce from `cloud_sync` (`POST /device/sync`).
+/// Applies the exact same `BUILD_EPOCH` and `LAST_REFUSED_BUILD` gates as
+/// [`handle_announce`].
+#[cfg(feature = "https")]
+pub fn queue_cloud_announce(build: u64) {
+    if build <= BUILD_EPOCH {
+        return;
+    }
+    let refused = LAST_REFUSED_BUILD.lock(|cell| *cell.borrow());
+    if build == refused {
+        println!("[OTA] cloud build {build} was refused earlier - skipping");
+        return;
+    }
+    println!("[OTA] cloud announce accepted (build {build} > running {})", BUILD_EPOCH);
+    CURRENT_BUILD.lock(|cell| *cell.borrow_mut() = build);
+    PENDING_ANNOUNCE.lock(|cell| cell.borrow_mut().replace(Announce { build, url: None }));
+}
+
 /// Take the pending accepted announce, if any (clears it). Polled by main.rs.
 pub fn take_announce() -> Option<Announce> {
     PENDING_ANNOUNCE.lock(|cell| cell.borrow_mut().take())
@@ -238,11 +278,314 @@ pub async fn ota_update(
     url_override: Option<&str>,
     progress: fn(u32, u32),
 ) -> Result<(), &'static str> {
+    #[cfg(feature = "https")]
+    if uses_cloud_https(url_override) {
+        let Some(work) = super::https::try_pin(run_https(stack, flash, progress)) else {
+            return Err("no memory for https ota");
+        };
+        let res = match with_timeout(TIMEOUT, work).await {
+            Ok(result) => result,
+            Err(_) => Err("timeout (5 min overall)"),
+        };
+        super::tls::release();
+        return res;
+    }
     let url = url_override.unwrap_or(URL);
     match with_timeout(TIMEOUT, run(stack, flash, url, progress)).await {
         Ok(result) => result,
         Err(_) => Err("timeout (5 min overall)"),
     }
+}
+
+/// Cloudflare HTTPS OTA: fetches the Ed25519-signed manifest from
+/// `/device/ota/manifest?sigil=<sigil>`, verifies signature + monotonicity +
+/// slot size, then streams `/device/ota/firmware?build=<build>` over TLS into
+/// the inactive A/B OTA slot (4 KB sector writes), verifies SHA-256 + chip ID,
+/// and flips `otadata` to `New`.
+#[cfg(feature = "https")]
+async fn run_https(
+    stack: Stack<'static>,
+    flash: &'static crate::FlashMutex,
+    progress: fn(u32, u32),
+) -> Result<(), &'static str> {
+    use core::fmt::Write as _;
+    use https_proto::{write_head, Parser, Step};
+    use super::https;
+    use super::tls::{self, Host};
+
+    // --- Slot selection (MMU-verified, #55 guard) ---------------------------
+    let mut pt_mem = Vec::new();
+    pt_mem
+        .try_reserve_exact(partitions::PARTITION_TABLE_MAX_LEN)
+        .map_err(|_| "no memory for partition table")?;
+    pt_mem.resize(partitions::PARTITION_TABLE_MAX_LEN, 0);
+    let pt = flash
+        .lock()
+        .await
+        .read_partition_table(&mut pt_mem[..])
+        .map_err(|_| "partition table read failed")?;
+
+    let otadata = pt
+        .find_partition(PartitionType::Data(DataPartitionSubType::Ota))
+        .map_err(|_| "partition table scan failed")?
+        .ok_or("no otadata partition")?;
+
+    let booted = pt
+        .booted_partition()
+        .map_err(|_| "booted-slot probe failed")?
+        .ok_or("booted slot not in partition table")?;
+    let current = match booted.partition_type() {
+        PartitionType::App(sub) => sub,
+        _ => return Err("booted partition is not an app slot"),
+    };
+    let target = match current {
+        AppPartitionSubType::Ota0 | AppPartitionSubType::Factory => AppPartitionSubType::Ota1,
+        AppPartitionSubType::Ota1 => AppPartitionSubType::Ota0,
+        _ => return Err("unexpected boot slot"),
+    };
+    println!(
+        "[OTA] HTTPS running from {current:?} @{:#x} (MMU), writing to {target:?}",
+        booted.offset()
+    );
+
+    let target_entry = pt
+        .find_partition(PartitionType::App(target))
+        .map_err(|_| "partition table scan failed")?
+        .ok_or("target ota slot missing")?;
+    if target_entry.offset() == booted.offset() {
+        return Err("refused: target slot == running slot");
+    }
+    let slot_size = target_entry.len() as u64;
+
+    // --- Auth header + manifest fetch ---------------------------------------
+    let mut auth = String::<160>::new();
+    if auth.push_str("Bearer ").is_err() || auth.push_str(super::wifi_list::TOKEN).is_err() {
+        return Err("refused: WIFI_LIST_TOKEN too long");
+    }
+    let sigil = crate::net::sigil::get().sigil.as_str();
+    let mut mpath = String::<80>::new();
+    let _ = write!(mpath, "/device/ota/manifest?sigil={sigil}");
+
+    let headers = [("Authorization", auth.as_str()), ("User-Agent", "watch")];
+    let mreq = https::Request {
+        host: Host::WifiList,
+        method: "GET",
+        path: mpath.as_str(),
+        headers: &headers,
+        body: None,
+        max_body: 512,
+    };
+    let mut mbuf = Vec::new();
+    mbuf.try_reserve_exact(512).map_err(|_| "no memory for manifest")?;
+    mbuf.resize(512, 0);
+    let mut mlen = 0usize;
+    println!("[OTA] HTTPS GET {mpath}");
+    let mresp = https::request(stack, &mreq, |_, part| {
+        mbuf[mlen..mlen + part.len()].copy_from_slice(part);
+        mlen += part.len();
+    })
+    .await
+    .map_err(|e| {
+        println!("[OTA] manifest https error: {e:?}");
+        "manifest https failed"
+    })?;
+    if mresp.status == 404 {
+        return Err("refused: no cloud ota published");
+    }
+    if mresp.status != 200 {
+        println!("[OTA] manifest status {}", mresp.status);
+        return Err("manifest http status not 200");
+    }
+
+    let manifest = parse_manifest(&mbuf[..mlen])?;
+    drop(mbuf);
+    CURRENT_BUILD.lock(|cell| *cell.borrow_mut() = manifest.build);
+    if manifest.build <= BUILD_EPOCH {
+        return Err("refused: already up to date");
+    }
+    println!(
+        "[OTA] HTTPS manifest verified (ed25519 ok): build {} size {}",
+        manifest.build, manifest.size
+    );
+    if manifest.size == 0 || manifest.size > slot_size {
+        return Err("refused: signed size empty or larger than ota slot");
+    }
+
+    // --- Stream firmware over verified TLS into inactive slot ---------------
+    let host = Host::WifiList.name().ok_or("cloud host not set")?;
+    let mut fpath = String::<64>::new();
+    let _ = write!(fpath, "/device/ota/firmware?build={}", manifest.build);
+
+    let mut head_buf = Vec::new();
+    head_buf.try_reserve_exact(512).map_err(|_| "no memory for head")?;
+    head_buf.resize(512, 0);
+    let req_fields = https_proto::Request {
+        method: "GET",
+        host,
+        path: fpath.as_str(),
+        headers: &headers,
+        body_len: None,
+    };
+    let head_len = write_head(&req_fields, &mut head_buf).map_err(|_| "bad ota request")?;
+
+    let mut read_buf = Vec::new();
+    read_buf.try_reserve_exact(1024).map_err(|_| "no memory for tls read")?;
+    read_buf.resize(1024, 0);
+    let mut chunk = Vec::new();
+    chunk.try_reserve_exact(CHUNK).map_err(|_| "no memory for flash chunk")?;
+    chunk.resize(CHUNK, 0);
+
+    println!("[OTA] HTTPS GET {fpath} ({} bytes)", manifest.size);
+    let mut conn = tls::connect_to_download_host(stack, Host::WifiList)
+        .await
+        .map_err(|e| {
+            println!("[OTA] firmware tls connect error: {e:?}");
+            "firmware tls connect failed"
+        })?;
+
+    let mut hasher = Sha256::new();
+    let flashed_res: Result<u32, &'static str> = 'net: {
+        if let Err(e) = conn.write(&head_buf[..head_len]).await {
+            println!("[OTA] firmware write error: {e:?}");
+            break 'net Err("firmware request send failed");
+        }
+        drop(head_buf);
+
+        let mut parser = Parser::new();
+        let mut got_head = false;
+        let mut chunk_len: usize = 0;
+        let mut received: u64 = 0;
+        let mut flashed: u32 = 0;
+        let mut next_log = LOG_STEP;
+
+        loop {
+            let n = match conn.read(&mut read_buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    println!("[OTA] firmware read error at {received}: {e:?}");
+                    break 'net Err("firmware tls read failed");
+                }
+            };
+            if n == 0 {
+                if parser.finish().is_err() {
+                    break 'net Err("firmware response truncated");
+                }
+                if !got_head {
+                    break 'net Err("empty firmware response");
+                }
+                break 'net Ok(flashed);
+            }
+            let mut pos = 0usize;
+            while pos < n {
+                // Once headers are parsed, cap the fed slice to remaining space
+                // in `chunk` so Step::Body(part) always fits without spillover.
+                let end = if got_head {
+                    (pos + (CHUNK - chunk_len)).min(n)
+                } else {
+                    n
+                };
+                let (used, step) = match parser.feed(&read_buf[pos..end]) {
+                    Ok(v) => v,
+                    Err(_) => break 'net Err("firmware http parse error"),
+                };
+                pos += used;
+                let mut done = false;
+                match step {
+                    Step::More => {}
+                    Step::Head(h) => {
+                        if h.status != 200 {
+                            println!("[OTA] firmware status {}", h.status);
+                            break 'net Err("http status not 200");
+                        }
+                        match h.content_length {
+                            Some(cl) if cl == manifest.size => {
+                                got_head = true;
+                                progress(0, manifest.size as u32);
+                            }
+                            Some(_) => break 'net Err("refused: image size != signed manifest size"),
+                            None => break 'net Err("no content-length header"),
+                        }
+                    }
+                    Step::Body(part) => {
+                        if received + part.len() as u64 > manifest.size {
+                            break 'net Err("refused: body exceeded manifest size");
+                        }
+                        chunk[chunk_len..chunk_len + part.len()].copy_from_slice(part);
+                        chunk_len += part.len();
+                        received += part.len() as u64;
+                    }
+                    Step::Done => {
+                        done = true;
+                    }
+                }
+                if got_head && (chunk_len == CHUNK || (received == manifest.size && chunk_len > 0)) {
+                    if flashed == 0 {
+                        if chunk[0] != ESP_IMAGE_MAGIC {
+                            break 'net Err("refused: not an esp app image (bad magic)");
+                        }
+                        if chunk_len >= 14 {
+                            let img_chip = u16::from_le_bytes([chunk[12], chunk[13]]);
+                            if img_chip != crate::board::ESP_IMAGE_CHIP_ID {
+                                println!(
+                                    "[OTA] wrong chip_id {img_chip:#06x} != {:#06x}",
+                                    crate::board::ESP_IMAGE_CHIP_ID
+                                );
+                                break 'net Err("refused: wrong chip id");
+                            }
+                        }
+                    }
+                    hasher.update(&chunk[..chunk_len]);
+                    {
+                        let mut f = flash.lock().await;
+                        let Ok(mut region) = f.region(target_entry) else {
+                            break 'net Err("refused: target slot not writable (#55 guard)");
+                        };
+                        if region.write(flashed, &chunk[..chunk_len]).is_err() {
+                            break 'net Err("flash write failed");
+                        }
+                    }
+                    flashed += chunk_len as u32;
+                    chunk_len = 0;
+                    progress(flashed, manifest.size as u32);
+                    if flashed >= next_log {
+                        println!("[OTA] {flashed} / {} bytes", manifest.size);
+                        next_log += LOG_STEP;
+                    }
+                }
+                if done {
+                    break 'net Ok(flashed);
+                }
+            }
+        }
+    };
+    conn.close().await;
+
+    let flashed = flashed_res?;
+    if flashed as u64 != manifest.size {
+        return Err("firmware download short");
+    }
+    println!("[OTA] HTTPS download complete ({flashed} bytes flashed)");
+
+    let digest = hasher.finalize();
+    if digest[..] != manifest.sha256[..] {
+        return Err("refused: image sha256 != signed manifest");
+    }
+    println!("[OTA] image digest matches signed manifest");
+
+    // --- Flip otadata to new slot -------------------------------------------
+    {
+        let mut f = flash.lock().await;
+        let region = f
+            .region(otadata)
+            .map_err(|_| "otadata not writable (#55 guard)")?;
+        let mut ota = Ota::new(region, 2).map_err(|_| "otadata invalid")?;
+        ota.set_current_app_partition(target)
+            .map_err(|_| "otadata slot switch failed")?;
+        ota.set_current_ota_state(OtaImageState::New)
+            .map_err(|_| "otadata state update failed")?;
+    }
+    println!("[OTA] update staged - reboot to apply");
+    Ok(())
 }
 
 async fn run(

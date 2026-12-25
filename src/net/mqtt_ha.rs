@@ -66,6 +66,11 @@ const ANNOUNCE_WAIT: Duration = Duration::from_millis(1500);
 /// fast, so an unreachable broker still gives up in ~2 s. This only widens the
 /// backstop for the pathological case.
 pub async fn publish_burst(stack: Stack<'static>, batt_pct: u8) {
+    // Skip when no MQTT_BROKER was configured in this build — avoids wasting a
+    // 2 s TCP connect timeout against the placeholder default on every boot.
+    if option_env!("MQTT_BROKER").is_none() {
+        return;
+    }
     // One retry on a TRANSIENT failure. The first connect of a boot burst can
     // race the just-completed association settling (observed on the S3-CYD:
     // a lone `tcp connect` fail while the C6 reaches the same broker fine),

@@ -1,11 +1,25 @@
 {
-  // WiFi list for the watches. Deploy: see README.md (the hostname is passed on the command line).
+  // WiFi list, HTTPS OTA, and fleet sync for the watches. Deploy: see README.md.
   "name": "watch-wifi-list",
   "main": "src/index.js",
-  "compatibility_date": "2026-12-01",
+  "compatibility_date": "2026-12-25",
   "workers_dev": false,
   "preview_urls": false,
-  "durable_objects": { "bindings": [{ "name": "STORE", "class_name": "WifiStore" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WifiStore"] }],
-  "observability": { "enabled": false }
+  "durable_objects": {
+    "bindings": [
+      { "name": "STORE", "class_name": "WifiStore" },
+      { "name": "FLEET", "class_name": "FleetStore" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["WifiStore"] },
+    { "tag": "v2", "new_sqlite_classes": ["FleetStore"] }
+  ],
+  "r2_buckets": [
+    { "binding": "OTA_BUCKET", "bucket_name": "watch-ota" }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  }
 }

@@ -585,6 +585,14 @@ pub async fn connect_to_download(stack: Stack<'static>) -> Result<TlsConn<'stati
     connect_with(stack, Host::Deepgram, [RX_DOWNLOAD, TX_LEN]).await
 }
 
+/// Like [`connect_to_download`], for any [`Host`] (e.g. Cloudflare HTTPS OTA).
+pub async fn connect_to_download_host(
+    stack: Stack<'static>,
+    host: Host,
+) -> Result<TlsConn<'static>, TlsError> {
+    connect_with(stack, host, [RX_DOWNLOAD, TX_LEN]).await
+}
+
 async fn connect_with(
     stack: Stack<'static>,
     host: Host,

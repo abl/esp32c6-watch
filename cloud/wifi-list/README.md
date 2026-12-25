@@ -1,30 +1,37 @@
-# WiFi list for the watches
+# Watch cloud sync, WiFi list & HTTPS OTA
 
-A Cloudflare Worker that keeps the WiFi networks the watches may join, and a web page to edit them.
+A Cloudflare Worker (Durable Objects + R2) serving the watches over verified TLS:
 
-| Path | Who | Protection |
-|---|---|---|
-| `/admin` | people | Cloudflare Access, checked again by the Worker |
-| `/device/networks` | watches | bearer token, one shared by all watches |
+| Path | Who | Protection | Purpose |
+|---|---|---|---|
+| `/admin` | people | Cloudflare Access (checked by edge + Worker) | Edit WiFi list, view watches, send notifications |
+| `/device/networks` | watches | bearer token (`WIFI_LIST_TOKEN`) | Fetch WiFi list (`wifi1`, ETag/304) |
+| `/device/sync` | watches | bearer token (`WIFI_LIST_TOKEN`) | Report battery/build telemetry, fetch unseen notifications + pending OTA build (`sync1`) |
+| `/device/ota/manifest` | watches | bearer token (`WIFI_LIST_TOKEN`) | Fetch Ed25519-signed OTA manifest from R2 |
+| `/device/ota/firmware` | watches | bearer token (`WIFI_LIST_TOKEN`) | Stream OTA app binary from R2 |
 
-- The list is stored AES-256-GCM encrypted in a Durable Object. The key is a Worker secret, so Cloudflare
-  can technically decrypt it. Watches receive it decrypted, over TLS.
-- The page never shows a saved password. Leaving it empty while editing keeps the old one.
-- Without the Access settings below, `/admin` answers 403 to everyone.
+- The WiFi list is stored AES-256-GCM encrypted in `WifiStore` (Durable Object).
+- Telemetry and notifications live in `FleetStore` (SQLite-backed Durable Object).
+- Firmware images and signed manifests live in R2 (`watch-ota`):
+  - `builds/<epoch>/watch.bin`
+  - `builds/<epoch>/watch.bin.manifest`
+  - `targets/default` (and optional per-watch `targets/<sigil>`)
+- Watches verify every OTA manifest's Ed25519 signature against `OTA_SIGNING_PUBKEY` (`crates/ota-proto/src/lib.rs`) before writing flash, so even a compromised Worker/token cannot flash unsigned firmware.
 
-## Set up
+## Set up & deploy
 
 ```sh
 npm test
+wrangler r2 bucket create watch-ota
 wrangler deploy --domain <hostname>
 wrangler secret bulk secrets.json   # LIST_KEY: base64 of 32 random bytes; DEVICE_TOKEN_SHA256: hex
 wrangler secret put ACCESS_TEAM_DOMAIN   # <team>.cloudflareaccess.com
 wrangler secret put ACCESS_AUD           # the Access application's "Application Audience (AUD) Tag"
 ```
 
-In Cloudflare Zero Trust, add a self-hosted Access application for `<hostname>`, path `admin`, with an
-Allow policy listing the editors' email addresses. Do not cover `/device`: watches cannot sign in.
+## Publish an OTA firmware update
 
-Watches: set `WIFI_LIST_HOST` and `WIFI_LIST_TOKEN` in `.cargo/config.toml` (gitignored) and rebuild.
-Losing `LIST_KEY` loses the list. To revoke a lost watch, change the token and update the others.
-Until a watch is online once with a network it already knows, it cannot fetch the list.
+```sh
+tools/cloud_ota_push.sh                     # fleet-wide (targets/default)
+tools/cloud_ota_push.sh --target <sigil>    # one watch only
+```

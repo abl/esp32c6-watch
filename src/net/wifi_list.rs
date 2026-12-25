@@ -15,7 +15,7 @@ use esp_radio::wifi::WifiController;
 
 use super::https::{self, HttpsError};
 use super::net_task::{PassBuf, SsidBuf};
-use super::tls::{self, Host, TlsError};
+use super::tls::{Host, TlsError};
 use crate::FlashMutex;
 use ::wifi_list::{check, from_record, networks, to_record, MAX_TEXT, RECORD_LEN};
 
@@ -23,7 +23,7 @@ use ::wifi_list::{check, from_record, networks, to_record, MAX_TEXT, RECORD_LEN}
 const RECORD_AT: u32 = 0x2000;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-const TOKEN: &str = match option_env!("WIFI_LIST_TOKEN") {
+pub(crate) const TOKEN: &str = match option_env!("WIFI_LIST_TOKEN") {
     Some(t) => t,
     None => "",
 };
@@ -52,8 +52,8 @@ pub async fn update(stack: Stack<'static>, flash: &'static FlashMutex, config_at
         Some(f) => with_timeout(TIMEOUT, f).await.unwrap_or(Err(HttpsError::Tls(TlsError::Timeout))),
         None => Err(HttpsError::Tls(TlsError::NoMemory)),
     };
-    // One request per sync: a kept session would only take memory from the games.
-    tls::release();
+    // Caller (`net_task`) releases TLS after `cloud_sync::sync` finishes so both
+    // requests share the same resumed session.
     if let Err(e) = result {
         println!("[WLIST] not updated: {e:?}");
     }
