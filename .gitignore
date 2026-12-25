@@ -1,6 +1,7 @@
 target/
 .cargo/config.toml
 .claude/
+.wrangler/
 __pycache__/
 
 # Agent working state (handoffs, vendored reference trees, capture logs). Real
