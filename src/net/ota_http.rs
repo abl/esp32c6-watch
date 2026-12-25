@@ -411,23 +411,19 @@ async fn run_https(
         return Err("refused: signed size empty or larger than ota slot");
     }
 
-    // --- Stream firmware over verified TLS into inactive slot ---------------
-    let host = Host::WifiList.name().ok_or("cloud host not set")?;
-    let mut fpath = String::<64>::new();
-    let _ = write!(fpath, "/device/ota/firmware?build={}", manifest.build);
+    // --- Stream firmware in 64 KB TLS slices into the inactive slot ---------
+    // Cloudflare ramps TLS records from ~4-8 KB up to 16 KB after ~200 KB of
+    // continuous streaming on one connection, which exceeds our 8 KB mbedTLS
+    // input buffer (`ssl-in-content-len-8192`) with `RecordTooLarge`. Fetching
+    // 64 KB slices via resumed TLS sessions keeps every record well under 8 KB,
+    // needs zero extra RAM, and lets us retry any slice without restarting.
+    const OTA_SLICE: u64 = 64 * 1024;
+    const SLICE_MAX_RETRIES: u8 = 3;
 
+    let host = Host::WifiList.name().ok_or("cloud host not set")?;
     let mut head_buf = Vec::new();
     head_buf.try_reserve_exact(512).map_err(|_| "no memory for head")?;
     head_buf.resize(512, 0);
-    let req_fields = https_proto::Request {
-        method: "GET",
-        host,
-        path: fpath.as_str(),
-        headers: &headers,
-        body_len: None,
-    };
-    let head_len = write_head(&req_fields, &mut head_buf).map_err(|_| "bad ota request")?;
-
     let mut read_buf = Vec::new();
     read_buf.try_reserve_exact(1024).map_err(|_| "no memory for tls read")?;
     read_buf.resize(1024, 0);
@@ -435,132 +431,178 @@ async fn run_https(
     chunk.try_reserve_exact(CHUNK).map_err(|_| "no memory for flash chunk")?;
     chunk.resize(CHUNK, 0);
 
-    println!("[OTA] HTTPS GET {fpath} ({} bytes)", manifest.size);
-    let mut conn = tls::connect_to_download_host(stack, Host::WifiList)
-        .await
-        .map_err(|e| {
-            println!("[OTA] firmware tls connect error: {e:?}");
-            "firmware tls connect failed"
-        })?;
+    println!("[OTA] HTTPS GET build {} ({} bytes, 64 KB slices)", manifest.build, manifest.size);
+    progress(0, manifest.size as u32);
 
     let mut hasher = Sha256::new();
-    let flashed_res: Result<u32, &'static str> = 'net: {
-        if let Err(e) = conn.write(&head_buf[..head_len]).await {
-            println!("[OTA] firmware write error: {e:?}");
-            break 'net Err("firmware request send failed");
-        }
-        drop(head_buf);
+    let mut flashed: u32 = 0;
+    let mut next_log = LOG_STEP;
 
-        let mut parser = Parser::new();
-        let mut got_head = false;
-        let mut chunk_len: usize = 0;
-        let mut received: u64 = 0;
-        let mut flashed: u32 = 0;
-        let mut next_log = LOG_STEP;
+    while (flashed as u64) < manifest.size {
+        let mut slice_ok = false;
+        let mut last_err: &'static str = "firmware tls read failed";
 
-        loop {
-            let n = match conn.read(&mut read_buf).await {
-                Ok(n) => n,
+        for attempt in 0..SLICE_MAX_RETRIES {
+            let offset = flashed as u64;
+            let want = (manifest.size - offset).min(OTA_SLICE);
+            let mut fpath = String::<96>::new();
+            let _ = write!(
+                fpath,
+                "/device/ota/firmware?build={}&offset={offset}&len={want}",
+                manifest.build
+            );
+            let req_fields = https_proto::Request {
+                method: "GET",
+                host,
+                path: fpath.as_str(),
+                headers: &headers,
+                body_len: None,
+            };
+            let head_len = write_head(&req_fields, &mut head_buf).map_err(|_| "bad ota request")?;
+
+            let mut conn = match tls::connect_to_download_host(stack, Host::WifiList).await {
+                Ok(c) => c,
                 Err(e) => {
-                    println!("[OTA] firmware read error at {received}: {e:?}");
-                    break 'net Err("firmware tls read failed");
+                    println!("[OTA] slice @{offset} tls connect error (try {}): {e:?}", attempt + 1);
+                    last_err = "firmware tls connect failed";
+                    continue;
                 }
             };
-            if n == 0 {
-                if parser.finish().is_err() {
-                    break 'net Err("firmware response truncated");
+
+            let slice_res: Result<(), &'static str> = 'slice: {
+                if let Err(e) = conn.write(&head_buf[..head_len]).await {
+                    println!("[OTA] slice @{offset} write error: {e:?}");
+                    break 'slice Err("firmware request send failed");
                 }
-                if !got_head {
-                    break 'net Err("empty firmware response");
-                }
-                break 'net Ok(flashed);
-            }
-            let mut pos = 0usize;
-            while pos < n {
-                // Once headers are parsed, cap the fed slice to remaining space
-                // in `chunk` so Step::Body(part) always fits without spillover.
-                let end = if got_head {
-                    (pos + (CHUNK - chunk_len)).min(n)
-                } else {
-                    n
-                };
-                let (used, step) = match parser.feed(&read_buf[pos..end]) {
-                    Ok(v) => v,
-                    Err(_) => break 'net Err("firmware http parse error"),
-                };
-                pos += used;
-                let mut done = false;
-                match step {
-                    Step::More => {}
-                    Step::Head(h) => {
-                        if h.status != 200 {
-                            println!("[OTA] firmware status {}", h.status);
-                            break 'net Err("http status not 200");
+
+                let mut parser = Parser::new();
+                let mut got_head = false;
+                let mut chunk_len: usize = 0;
+                let mut slice_received: u64 = 0;
+
+                loop {
+                    let n = match conn.read(&mut read_buf).await {
+                        Ok(n) => n,
+                        Err(e) => {
+                            println!("[OTA] slice @{offset}+{} read error: {e:?}", slice_received);
+                            break 'slice Err("firmware tls read failed");
                         }
-                        match h.content_length {
-                            Some(cl) if cl == manifest.size => {
-                                got_head = true;
-                                progress(0, manifest.size as u32);
-                            }
-                            Some(_) => break 'net Err("refused: image size != signed manifest size"),
-                            None => break 'net Err("no content-length header"),
+                    };
+                    if n == 0 {
+                        if parser.finish().is_err() {
+                            break 'slice Err("firmware response truncated");
                         }
+                        if !got_head || slice_received != want {
+                            break 'slice Err("firmware slice short");
+                        }
+                        break 'slice Ok(());
                     }
-                    Step::Body(part) => {
-                        if received + part.len() as u64 > manifest.size {
-                            break 'net Err("refused: body exceeded manifest size");
-                        }
-                        chunk[chunk_len..chunk_len + part.len()].copy_from_slice(part);
-                        chunk_len += part.len();
-                        received += part.len() as u64;
-                    }
-                    Step::Done => {
-                        done = true;
-                    }
-                }
-                if got_head && (chunk_len == CHUNK || (received == manifest.size && chunk_len > 0)) {
-                    if flashed == 0 {
-                        if chunk[0] != ESP_IMAGE_MAGIC {
-                            break 'net Err("refused: not an esp app image (bad magic)");
-                        }
-                        if chunk_len >= 14 {
-                            let img_chip = u16::from_le_bytes([chunk[12], chunk[13]]);
-                            if img_chip != crate::board::ESP_IMAGE_CHIP_ID {
-                                println!(
-                                    "[OTA] wrong chip_id {img_chip:#06x} != {:#06x}",
-                                    crate::board::ESP_IMAGE_CHIP_ID
-                                );
-                                break 'net Err("refused: wrong chip id");
-                            }
-                        }
-                    }
-                    hasher.update(&chunk[..chunk_len]);
-                    {
-                        let mut f = flash.lock().await;
-                        let Ok(mut region) = f.region(target_entry) else {
-                            break 'net Err("refused: target slot not writable (#55 guard)");
+                    let mut pos = 0usize;
+                    while pos < n {
+                        // Once headers are parsed, cap the fed slice to remaining space
+                        // in `chunk` so Step::Body(part) always fits without spillover.
+                        let end = if got_head {
+                            (pos + (CHUNK - chunk_len)).min(n)
+                        } else {
+                            n
                         };
-                        if region.write(flashed, &chunk[..chunk_len]).is_err() {
-                            break 'net Err("flash write failed");
+                        let (used, step) = match parser.feed(&read_buf[pos..end]) {
+                            Ok(v) => v,
+                            Err(_) => break 'slice Err("firmware http parse error"),
+                        };
+                        pos += used;
+                        let mut done = false;
+                        match step {
+                            Step::More => {}
+                            Step::Head(h) => {
+                                if h.status != 200 {
+                                    println!("[OTA] firmware status {}", h.status);
+                                    break 'slice Err("http status not 200");
+                                }
+                                match h.content_length {
+                                    Some(cl) if cl == want => {
+                                        got_head = true;
+                                    }
+                                    Some(_) => break 'slice Err("refused: slice size mismatch"),
+                                    None => break 'slice Err("no content-length header"),
+                                }
+                            }
+                            Step::Body(part) => {
+                                if slice_received + part.len() as u64 > want {
+                                    break 'slice Err("refused: slice exceeded length");
+                                }
+                                chunk[chunk_len..chunk_len + part.len()].copy_from_slice(part);
+                                chunk_len += part.len();
+                                slice_received += part.len() as u64;
+                            }
+                            Step::Done => {
+                                done = true;
+                            }
+                        }
+                        if got_head
+                            && (chunk_len == CHUNK || (slice_received == want && chunk_len > 0))
+                        {
+                            if flashed == 0 {
+                                if chunk[0] != ESP_IMAGE_MAGIC {
+                                    break 'slice Err("refused: not an esp app image (bad magic)");
+                                }
+                                if chunk_len >= 14 {
+                                    let img_chip = u16::from_le_bytes([chunk[12], chunk[13]]);
+                                    if img_chip != crate::board::ESP_IMAGE_CHIP_ID {
+                                        println!(
+                                            "[OTA] wrong chip_id {img_chip:#06x} != {:#06x}",
+                                            crate::board::ESP_IMAGE_CHIP_ID
+                                        );
+                                        break 'slice Err("refused: wrong chip id");
+                                    }
+                                }
+                            }
+                            hasher.update(&chunk[..chunk_len]);
+                            {
+                                let mut f = flash.lock().await;
+                                let Ok(mut region) = f.region(target_entry) else {
+                                    break 'slice Err("refused: target slot not writable (#55 guard)");
+                                };
+                                if region.write(flashed, &chunk[..chunk_len]).is_err() {
+                                    break 'slice Err("flash write failed");
+                                }
+                            }
+                            flashed += chunk_len as u32;
+                            chunk_len = 0;
+                            progress(flashed, manifest.size as u32);
+                            if flashed >= next_log {
+                                println!("[OTA] {flashed} / {} bytes", manifest.size);
+                                next_log += LOG_STEP;
+                            }
+                        }
+                        if done {
+                            if slice_received != want {
+                                break 'slice Err("firmware slice short");
+                            }
+                            break 'slice Ok(());
                         }
                     }
-                    flashed += chunk_len as u32;
-                    chunk_len = 0;
-                    progress(flashed, manifest.size as u32);
-                    if flashed >= next_log {
-                        println!("[OTA] {flashed} / {} bytes", manifest.size);
-                        next_log += LOG_STEP;
-                    }
                 }
-                if done {
-                    break 'net Ok(flashed);
+            };
+            conn.close().await;
+
+            match slice_res {
+                Ok(()) => {
+                    slice_ok = true;
+                    break;
+                }
+                Err(e) if e.starts_with("refused:") => return Err(e),
+                Err(e) => {
+                    last_err = e;
+                    println!("[OTA] slice @{offset} failed (try {}/{}): {e}", attempt + 1, SLICE_MAX_RETRIES);
                 }
             }
         }
-    };
-    conn.close().await;
+        if !slice_ok {
+            return Err(last_err);
+        }
+    }
 
-    let flashed = flashed_res?;
     if flashed as u64 != manifest.size {
         return Err("firmware download short");
     }

@@ -248,6 +248,31 @@ export default {
           });
         }
 
+        const rawOff = url.searchParams.get("offset");
+        const rawLen = url.searchParams.get("len");
+        if (rawOff !== null || rawLen !== null) {
+          const offset = Number(rawOff);
+          const length = Number(rawLen);
+          if (
+            !Number.isSafeInteger(offset) || offset < 0 ||
+            !Number.isSafeInteger(length) || length < 1 || length > 262144
+          ) {
+            return reply("bad range", 400);
+          }
+          const obj = await env.OTA_BUCKET.get(`builds/${build}/watch.bin`, { range: { offset, length } });
+          if (!obj) return reply("firmware not found", 404);
+          if (offset >= obj.size) return reply("range out of bounds", 416);
+          const actual = Math.min(length, obj.size - offset);
+          return new Response(obj.body, {
+            status: 200,
+            headers: {
+              ...HEADERS,
+              "Content-Type": "application/octet-stream",
+              "Content-Length": String(actual),
+            },
+          });
+        }
+
         const obj = await env.OTA_BUCKET.get(`builds/${build}/watch.bin`);
         if (!obj) return reply("firmware not found", 404);
         // Stream straight out of R2 with exact Content-Length (never buffer 5+ MB in Worker RAM).
