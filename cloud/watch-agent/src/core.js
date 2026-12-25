@@ -7,9 +7,36 @@ const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const b64url = (s) => b64(s.replace(/-/g, "+").replace(/_/g, "/"));
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
 
-export const ALL_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm"];
-export const DEFAULT_CHILD_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm"];
-export const DEFAULT_ADULT_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm"];
+export const ALL_TOOLS = [
+  "get_time",
+  "get_weather",
+  "calculate",
+  "remember",
+  "forget",
+  "get_minecraft_realm",
+  "manage_timer",
+  "manage_alarm",
+];
+export const DEFAULT_CHILD_TOOLS = [
+  "get_time",
+  "get_weather",
+  "calculate",
+  "remember",
+  "forget",
+  "get_minecraft_realm",
+  "manage_timer",
+  "manage_alarm",
+];
+export const DEFAULT_ADULT_TOOLS = [
+  "get_time",
+  "get_weather",
+  "calculate",
+  "remember",
+  "forget",
+  "get_minecraft_realm",
+  "manage_timer",
+  "manage_alarm",
+];
 export const MEMORY_POLICIES = ["auto", "review", "parent_only"];
 export const MAX_ANSWER_CHARS = 400;
 export const MAX_MEMORIES = 50;
@@ -305,7 +332,7 @@ export function buildSystemPrompt(profile, memories, nowDate = new Date()) {
   if (tools.length) {
     lines.push(
       `Profile timezone: ${profile.timezone}. Home location: ${profile.defaultLocation}.`,
-      `Use your tools (${tools.join(", ")}) whenever asked for the current time, weather, math calculations, who is on the Minecraft Realm, or to remember/forget facts—never guess live facts or multi-step math.`,
+      `Use your tools (${tools.join(", ")}) whenever asked for the current time, weather, math calculations, who is on the Minecraft Realm, to set/check/cancel countdown timers or alarms on the watch, or to remember/forget facts—never guess live facts or multi-step math, and never claim you set or changed a timer or alarm without calling the tool.`,
     );
     if (profile.memoryPolicy === "review" && tools.includes("remember")) {
       lines.push("Note: new memories go to a parent for approval before becoming active.");
@@ -364,8 +391,8 @@ export function extractFlagAndShapeReply(rawText, maxChars = MAX_ANSWER_CHARS) {
 }
 
 /** Compact OpenAI /v1/chat/completions payload (well under the watch's 8 KB TLS record cap). */
-export function formatOpenAiCompletion({ id, model, text, usage }) {
-  return {
+export function formatOpenAiCompletion({ id, model, text, usage, watchCmds = "" }) {
+  const out = {
     id,
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
@@ -383,6 +410,197 @@ export function formatOpenAiCompletion({ id, model, text, usage }) {
       total_tokens: (usage?.prompt_tokens ?? 0) + (usage?.completion_tokens ?? 0),
     },
   };
+  if (typeof watchCmds === "string" && watchCmds.trim()) {
+    out.watch_cmds = watchCmds.trim();
+  }
+  return out;
+}
+
+// ============================================================================
+// Watch Timers & Alarms helpers (mirrors crates/timer-alarm wire protocol)
+// ============================================================================
+
+export const MAX_WATCH_TIMERS = 4;
+export const MAX_WATCH_ALARMS = 6;
+export const MAX_TIMER_SECS = 86_399;
+
+const DAY_BITS = {
+  sun: 1 << 0,
+  sunday: 1 << 0,
+  su: 1 << 0,
+  mon: 1 << 1,
+  monday: 1 << 1,
+  mo: 1 << 1,
+  tue: 1 << 2,
+  tues: 1 << 2,
+  tuesday: 1 << 2,
+  tu: 1 << 2,
+  wed: 1 << 3,
+  wednesday: 1 << 3,
+  we: 1 << 3,
+  thu: 1 << 4,
+  thur: 1 << 4,
+  thurs: 1 << 4,
+  thursday: 1 << 4,
+  th: 1 << 4,
+  fri: 1 << 5,
+  friday: 1 << 5,
+  fr: 1 << 5,
+  sat: 1 << 6,
+  saturday: 1 << 6,
+  sa: 1 << 6,
+};
+
+/** Sanitize a watch timer/alarm label (max 20 printable ASCII chars, no wire delimiters). */
+export function sanitizeWatchLabel(raw) {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[;|/]/g, " ")
+    .replace(/[^\x20-\x7e]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 20);
+}
+
+/** Format seconds into human-friendly countdown text, e.g. "10:00" or "1:05:00". */
+export function formatDurationSecs(secs) {
+  const n = Math.max(0, Math.trunc(Number(secs) || 0));
+  const h = Math.floor(n / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  const s = n % 60;
+  const pad = (x) => String(x).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+/** Format 24-hour (hour, minute) as "8:30 AM". */
+export function formatTime12h(hour, minute) {
+  const h = Number(hour) % 24;
+  const m = Number(minute) % 60;
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  const ap = h < 12 ? "AM" : "PM";
+  return `${h12}:${String(m).padStart(2, "0")} ${ap}`;
+}
+
+/** Parse alarm time string ("08:30", "8:30", "8:30 AM", "8:30pm", "7am") into { hour, minute, hhmm }. */
+export function parseAlarmTime(raw) {
+  if (typeof raw !== "string") throw new BadInput("time must be a string like '08:30'");
+  const s = raw.trim().toLowerCase();
+  const m = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/.exec(s);
+  if (!m) throw new BadInput(`Invalid alarm time '${raw}'. Use 24-hour HH:MM like '08:30' or '20:15'.`);
+  let hour = Number(m[1]);
+  const minute = m[2] !== undefined ? Number(m[2]) : 0;
+  const meridiem = m[3] || "";
+  if (minute < 0 || minute > 59) throw new BadInput("Alarm minute must be 00–59.");
+  if (meridiem) {
+    if (hour < 1 || hour > 12) throw new BadInput("12-hour alarm hour must be 1–12.");
+    if (meridiem === "am") hour = hour === 12 ? 0 : hour;
+    else hour = hour === 12 ? 12 : hour + 12;
+  } else if (hour < 0 || hour > 23) {
+    throw new BadInput("Alarm hour must be 00–23.");
+  }
+  const hhmm = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  return { hour, minute, hhmm };
+}
+
+/** Parse day specification (array or string) into 7-bit mask matching crates/timer-alarm DayMask. */
+export function parseDaysSpec(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return { mask: 0x00, label: "Once" };
+  }
+  const tokens = Array.isArray(raw)
+    ? raw.flatMap((x) => String(x ?? "").split(/[,\s]+/))
+    : String(raw).split(/[,\s]+/);
+
+  let mask = 0;
+  for (const tok of tokens) {
+    const k = tok.trim().toLowerCase();
+    if (!k || k === "once" || k === "none" || k === "one-time" || k === "onetime") continue;
+    if (k === "weekdays" || k === "weekday" || k === "workdays" || k === "mon-fri") {
+      mask |= 0x3e;
+      continue;
+    }
+    if (k === "weekends" || k === "weekend") {
+      mask |= 0x41;
+      continue;
+    }
+    if (k === "daily" || k === "everyday" || k === "every_day" || k === "all") {
+      mask |= 0x7f;
+      continue;
+    }
+    if (Object.hasOwn(DAY_BITS, k)) {
+      mask |= DAY_BITS[k];
+      continue;
+    }
+    throw new BadInput(`Unknown weekday '${tok}'. Use sun..sat, weekdays, weekends, daily, or once.`);
+  }
+  mask &= 0x7f;
+  return { mask, label: formatDayMask(mask) };
+}
+
+/** Human-readable label for a 7-bit day mask. */
+export function formatDayMask(mask) {
+  const b = Number(mask) & 0x7f;
+  if (b === 0x00) return "Once";
+  if (b === 0x3e) return "Weekdays";
+  if (b === 0x41) return "Weekends";
+  if (b === 0x7f) return "Every day";
+  const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const out = [];
+  for (let i = 0; i < 7; i++) {
+    if (b & (1 << i)) out.push(names[i]);
+  }
+  return out.join(" ");
+}
+
+/**
+ * Parse compact X-Watch-Schedule header sent by the watch:
+ *   T<id>=<rem>/<dur>/<r|p>/<label>;A<id>=<HH>:<MM>/<mask_hex>/<1|0>/<label>
+ */
+export function parseWatchSchedule(raw) {
+  const timers = [];
+  const alarms = [];
+  if (typeof raw !== "string" || !raw.trim()) return { timers, alarms };
+  for (const entry of raw.slice(0, 512).split(";")) {
+    const s = entry.trim();
+    if (!s) continue;
+    let m = /^T(\d)=(\d+)\/(\d+)\/([rp])\/(.*)$/.exec(s);
+    if (m) {
+      const id = Number(m[1]);
+      const remainingSeconds = Number(m[2]);
+      const durationSeconds = Number(m[3]);
+      if (id >= 1 && id <= MAX_WATCH_TIMERS && Number.isFinite(remainingSeconds) && Number.isFinite(durationSeconds)) {
+        timers.push({
+          id,
+          remainingSeconds,
+          durationSeconds,
+          paused: m[4] === "p",
+          label: sanitizeWatchLabel(m[5]),
+        });
+      }
+      continue;
+    }
+    m = /^A(\d)=(\d{2}):(\d{2})\/([0-9a-fA-F]{1,2})\/([01])\/(.*)$/.exec(s);
+    if (m) {
+      const id = Number(m[1]);
+      const hour = Number(m[2]);
+      const minute = Number(m[3]);
+      const mask = parseInt(m[4], 16) & 0x7f;
+      if (id >= 1 && id <= MAX_WATCH_ALARMS && hour <= 23 && minute <= 59) {
+        alarms.push({
+          id,
+          hour,
+          minute,
+          time: `${m[2]}:${m[3]}`,
+          time12h: formatTime12h(hour, minute),
+          mask,
+          days: formatDayMask(mask),
+          enabled: m[5] === "1",
+          label: sanitizeWatchLabel(m[6]),
+        });
+      }
+    }
+  }
+  return { timers, alarms };
 }
 
 // ============================================================================

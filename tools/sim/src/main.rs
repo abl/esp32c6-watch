@@ -75,7 +75,8 @@ OPTIONS:
   --overlay <name>        Open an overlay at startup:
                           launcher, settings, shade, climate, lights, energy, wled,
                           ping, ping-pulse, theme, power-menu, switcher, volume,
-                          voice (or ask), message, sound, hunt, story
+                          voice (or ask), message, sound, hunt, story,
+                          timers, timers-active, alarms, alarm-edit, alert
   --theme <0..3|name>     Color scheme: 0/midnight, 1/paper, 2/amber, 3/violet
   --time <HH:MM[:SS]>     Pin clock time (deterministic screenshots)
   --aod                   Enable Always-On Display preview
@@ -428,6 +429,8 @@ fn close_all_overlays(ui: &WatchShell) {
     ui.set_ping_open(false);
     ui.set_ping_pulse_open(false);
     ui.set_theme_open(false);
+    ui.set_timers_open(false);
+    ui.set_alert_open(false);
     ui.set_power_menu_open(false);
     ui.set_switcher_open(false);
     ui.set_volume_overlay_open(false);
@@ -469,9 +472,73 @@ fn open_overlay_by_name(ui: &WatchShell, name: &str) -> Result<(), String> {
         "sound" | "mic" => ui.set_mic_open(true),
         "hunt" => ui.set_hunt_open(true),
         "story" => ui.set_story_open(true),
+        "timers" => {
+            ui.set_timers_tab(0);
+            ui.set_timers_view(0);
+            ui.set_timer_has_active(false);
+            ui.set_timer_custom_mins(10);
+            ui.set_timers_open(true);
+        }
+        "timers-active" => {
+            ui.set_timers_tab(0);
+            ui.set_timers_view(0);
+            ui.set_timer_has_active(true);
+            ui.set_timer_active_id(1);
+            ui.set_timer_count(2);
+            ui.set_timer_slots_mask(0b0011);
+            ui.set_timer_display(SharedString::from("09:42"));
+            ui.set_timer_label(SharedString::from("Pasta"));
+            ui.set_timer_progress(0.81);
+            ui.set_timer_paused(false);
+            ui.set_timers_open(true);
+        }
+        "alarms" => {
+            let rows = vec![
+                AlarmRow {
+                    time_text: SharedString::from("8:30 AM"),
+                    meta_text: SharedString::from("Weekdays \u{00b7} Wake up"),
+                    enabled: true,
+                    idx: 0,
+                },
+                AlarmRow {
+                    time_text: SharedString::from("7:00 AM"),
+                    meta_text: SharedString::from("Mon Wed Fri \u{00b7} Run"),
+                    enabled: true,
+                    idx: 1,
+                },
+                AlarmRow {
+                    time_text: SharedString::from("9:00 PM"),
+                    meta_text: SharedString::from("Every day \u{00b7} Bedtime"),
+                    enabled: false,
+                    idx: 2,
+                },
+            ];
+            ui.set_alarm_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+            ui.set_alarm_count(3);
+            ui.set_timers_tab(1);
+            ui.set_timers_view(0);
+            ui.set_timers_open(true);
+        }
+        "alarm-edit" => {
+            ui.set_alarm_edit_idx(0);
+            ui.set_alarm_edit_days(0x3E);
+            ui.set_alarm_edit_step(5);
+            ui.set_alarm_edit_time_text(SharedString::from("8:30 AM"));
+            ui.set_alarm_edit_days_text(SharedString::from("Weekdays"));
+            ui.set_timers_tab(1);
+            ui.set_timers_view(2);
+            ui.set_timers_open(true);
+        }
+        "alert" => {
+            ui.set_alert_is_alarm(true);
+            ui.set_alert_title(SharedString::from("8:30 AM"));
+            ui.set_alert_subtitle(SharedString::from("Weekdays \u{00b7} Wake up"));
+            ui.set_alert_lit(true);
+            ui.set_alert_open(true);
+        }
         _ => {
             return Err(format!(
-                "unknown --overlay '{name}' (valid: launcher, settings, shade, climate, lights, energy, wled, ping, ping-pulse, theme, power-menu, switcher, volume, voice, ask, message, sound, hunt, story)"
+                "unknown --overlay '{name}' (valid: launcher, settings, shade, climate, lights, energy, wled, ping, ping-pulse, theme, power-menu, switcher, volume, voice, ask, message, sound, hunt, story, timers, timers-active, alarms, alarm-edit, alert)"
             ));
         }
     }

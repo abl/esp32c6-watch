@@ -21,10 +21,13 @@ pub fn escape<const N: usize>(text: &str, out: &mut String<N>) -> Option<()> {
 }
 
 /// Collects the answer from the reply's bytes as they arrive: its first `"content"` string,
-/// cut at `N` bytes. Reasoning models add their thoughts under other names.
+/// cut at `N` bytes, plus an optional `"watch_cmds"` action string emitted by watch-agent
+/// tools (timers/alarms). Reasoning models add their thoughts under other names.
 pub struct Answer<const N: usize> {
     json: Json,
     text: String<N>,
+    cmds_json: Json,
+    cmds: String<256>,
 }
 
 impl<const N: usize> Default for Answer<N> {
@@ -35,12 +38,22 @@ impl<const N: usize> Default for Answer<N> {
 
 impl<const N: usize> Answer<N> {
     pub const fn new() -> Self {
-        Self { json: Json::new(), text: String::new() }
+        Self {
+            json: Json::new(),
+            text: String::new(),
+            cmds_json: Json::new(),
+            cmds: String::new(),
+        }
     }
     pub fn feed(&mut self, input: &[u8]) {
         for &b in input {
             self.json.push(b"\"content\":\"", b, &mut self.text);
+            self.cmds_json.push(b"\"watch_cmds\":\"", b, &mut self.cmds);
         }
+    }
+    /// Optional compact watch commands returned by watch-agent tools (e.g. `"T+600|Pasta"`).
+    pub fn cmds(&self) -> &str {
+        self.cmds.as_str()
     }
     /// The answer for the screen and the voice: printable ASCII, all the screen's font has,
     /// without Markdown marks and repeated spaces.
@@ -98,6 +111,17 @@ mod tests {
         let mut a = Answer::<128>::new();
         a.feed(br#"{"choices":[{"message":{"content":null,"reasoning":"hm"}}]}"#);
         assert_eq!(a.plain(), "");
+    }
+    #[test]
+    fn extracts_watch_cmds_alongside_content() {
+        let reply = r#"{"id":"c","choices":[{"message":{"role":"assistant","content":"I set a 10 minute timer for pasta."}}],"watch_cmds":"T+600|Pasta;A+08:30:3e|School"}"#;
+        for cut in 0..=reply.len() {
+            let mut a = Answer::<128>::new();
+            a.feed(&reply.as_bytes()[..cut]);
+            a.feed(&reply.as_bytes()[cut..]);
+            assert_eq!(a.plain(), "I set a 10 minute timer for pasta.");
+            assert_eq!(a.cmds(), "T+600|Pasta;A+08:30:3e|School");
+        }
     }
     #[test]
     fn escaping() {

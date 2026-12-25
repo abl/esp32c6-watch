@@ -390,8 +390,9 @@ fn set_rtc_from_unix(
     let hours = (time_of_day / 3600) as u8;
     let minutes = ((time_of_day % 3600) / 60) as u8;
     let seconds = (time_of_day % 60) as u8;
-    let (year, month, day) = days_to_date(local_secs.div_euclid(86400) as i32);
-    let dt = crate::peripherals::rtc::DateTime::new(
+    let local_days = local_secs.div_euclid(86400) as i32;
+    let (year, month, day) = days_to_date(local_days);
+    let mut dt = crate::peripherals::rtc::DateTime::new(
         (year - 2000) as u8,
         month as u8,
         day as u8,
@@ -399,8 +400,83 @@ fn set_rtc_from_unix(
         minutes,
         seconds,
     );
+    // 1970-01-01 was Thursday (4 in 0=Sun..6=Sat).
+    dt.weekday = (local_days + 4).rem_euclid(7) as u8;
     let _ = rtc.set_time(&dt);
     (hours, minutes, seconds)
+}
+
+/// Convert the watch's last RTC reading (or uptime fallback on boards without
+/// a PCF85063A RTC) into a [`timer_alarm::WallTime`].
+fn wall_time_now(last_dt: Option<&DateTime>, uptime_secs: u64) -> timer_alarm::WallTime {
+    if let Some(dt) = last_dt {
+        timer_alarm::WallTime::from_ymd_hms(
+            2000 + dt.year as u16,
+            dt.month,
+            dt.day,
+            dt.hours,
+            dt.minutes,
+            dt.seconds,
+        )
+    } else {
+        let days = (uptime_secs / 86_400) as i32;
+        let tod = (uptime_secs % 86_400) as u32;
+        let (y, m, d) = days_to_date(days + 20_454); // 2026-01-01
+        timer_alarm::WallTime::from_ymd_hms(
+            y as u16,
+            m as u8,
+            d as u8,
+            (tod / 3600) as u8,
+            ((tod % 3600) / 60) as u8,
+            (tod % 60) as u8,
+        )
+    }
+}
+
+/// Push the active timer countdown view into the resident Slint scene.
+fn push_timers_ui(
+    shell: &ui::slint_shell::ShellUi,
+    engine: &timer_alarm::Engine,
+    selected_id: &mut u8,
+    custom_mins: u16,
+    now_secs: u64,
+) {
+    let mut mask = 0u8;
+    let mut first_id = 0u8;
+    let mut count = 0usize;
+    for t in &engine.timers {
+        if t.active {
+            mask |= 1 << (t.id - 1);
+            if first_id == 0 {
+                first_id = t.id;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        *selected_id = 0;
+        shell.set_timer_state(false, 0, 0, 0, "10:00", "", 0.0, false, custom_mins);
+        return;
+    }
+    if *selected_id == 0 || (mask & (1 << (*selected_id - 1))) == 0 {
+        *selected_id = first_id;
+    }
+    if let Some(t) = engine.timers.iter().find(|t| t.active && t.id == *selected_id) {
+        let rem = t.remaining(now_secs);
+        let disp = timer_alarm::format_duration(rem);
+        let prog = t.progress(now_secs);
+        shell.set_timer_state(
+            true,
+            t.id,
+            count,
+            mask,
+            disp.as_str(),
+            t.label.as_str(),
+            prog,
+            t.paused,
+            custom_mins,
+        );
+    }
 }
 
 /// Page label for the WATCH telemetry `scr` field, keyed by the Slint shell's
@@ -879,6 +955,17 @@ async fn cfg_save(
 ) -> bool {
     match offset {
         Some(off) => peripherals::config::save(&mut *flash.lock().await, off, cfg).is_ok(),
+        None => false,
+    }
+}
+
+async fn alarms_save(
+    flash: &'static FlashMutex,
+    offset: Option<u32>,
+    engine: &timer_alarm::Engine,
+) -> bool {
+    match offset {
+        Some(off) => peripherals::config::save_alarms(&mut *flash.lock().await, off, engine).is_ok(),
         None => false,
     }
 }
@@ -2076,6 +2163,13 @@ async fn main(_spawner: Spawner) -> ! {
     let mut watch_cfg = config_offset
         .and_then(|off| peripherals::config::load(&mut flash, off))
         .unwrap_or_default();
+    // Timers & alarms engine lives on the heap (zero .bss cost against STACK_FLOOR).
+    let mut timer_engine = alloc::boxed::Box::new(timer_alarm::Engine::new());
+    if let Some(off) = config_offset {
+        if peripherals::config::load_alarms(&mut flash, off, &mut timer_engine) {
+            println!("[ALM] loaded {} persisted alarm(s)", timer_engine.alarm_count());
+        }
+    }
     if watch_cfg.ssid.is_empty() {
         let _ = watch_cfg.ssid.push_str(option_env!("WIFI_SSID").unwrap_or(""));
         let _ = watch_cfg.pass.push_str(option_env!("WIFI_PASS").unwrap_or(""));
@@ -2744,6 +2838,27 @@ async fn main(_spawner: Spawner) -> ! {
         pwron_short.label(),
         pwron_long.label(),
     );
+    // Timers & alarms UI state
+    let mut timer_selected_id: u8 = 0;
+    let mut timer_custom_mins: u16 = 10;
+    let mut alarm_edit_idx: i32 = -1;
+    let mut alarm_edit_hour: u8 = 8;
+    let mut alarm_edit_min: u8 = 30;
+    let mut alarm_edit_days: timer_alarm::DayMask = timer_alarm::DayMask::WEEKDAYS;
+    let mut alarm_edit_step: u8 = 5;
+    let mut alert_lit = false;
+    let mut alert_next_pulse = Instant::now();
+    let mut alert_next_chime = Instant::now();
+    let mut alert_resume_app: Option<AppState> = None;
+    let mut last_timer_tick_sec: u64 = u64::MAX;
+    shell.set_alarms(&timer_engine);
+    shell.set_alarm_editor(
+        alarm_edit_idx,
+        alarm_edit_hour,
+        alarm_edit_min,
+        alarm_edit_days,
+        alarm_edit_step,
+    );
     let mut mesh_channel_pinned = false;
     // The channel ESP-NOW is currently tuned to, so an elected change retunes
     // even while the pin is already held (0 = never tuned).
@@ -2876,6 +2991,7 @@ async fn main(_spawner: Spawner) -> ! {
                 | AppState::Message
                 | AppState::Story
                 | AppState::Theme
+                | AppState::Timers
                 | AppState::Settings => {
                     // Slint animations (launcher slide, flings) need frame pacing;
                     // otherwise pace by the visible page's live-data cadence.
@@ -2929,6 +3045,18 @@ async fn main(_spawner: Spawner) -> ! {
         // re-pin and repeat copies stay responsive.
         let tick = if message.is_some() {
             tick.min(Duration::from_millis(100))
+        } else {
+            tick
+        };
+        // Timers & alarms cadence override: keep waking even from screen-off /
+        // AOD when a countdown is running (1s), an alarm is armed (5s), or an
+        // alert is actively ringing (250ms). Zero cost when nothing is set.
+        let tick = if timer_engine.is_ringing() {
+            tick.min(Duration::from_millis(250))
+        } else if timer_engine.has_running_timer() {
+            tick.min(Duration::from_secs(1))
+        } else if timer_engine.has_armed_alarm() {
+            tick.min(Duration::from_secs(5))
         } else {
             tick
         };
@@ -3446,8 +3574,15 @@ async fn main(_spawner: Spawner) -> ! {
         // === RTC 1Hz ===
         // Stash the reading; the shell arm pushes it via shell.set_time (which
         // no-ops until the second actually ticks). Read at state >= 1 too so the
-        // AOD minute-gated repaint has a fresh `last_dt` to compare against.
-        if screen_state >= 1 && now >= next_rtc {
+        // AOD minute-gated repaint has a fresh `last_dt` to compare against —
+        // and even at screen_state == 0 when a timer or alarm is active so
+        // countdowns and alarms fire on time from screen-off.
+        if (screen_state >= 1
+            || timer_engine.has_running_timer()
+            || timer_engine.has_armed_alarm()
+            || timer_engine.is_ringing())
+            && now >= next_rtc
+        {
             if let Ok(dt) = rtc.get_time() {
                 // Feed the notification wall clock (#32): arrival stamps and
                 // age labels ride the PCF85063, not embassy-time (which AOD
@@ -3459,6 +3594,111 @@ async fn main(_spawner: Spawner) -> ! {
                 last_dt = Some(dt);
             }
             next_rtc = now + Duration::from_secs(1);
+        }
+
+        // === Timers & Alarms tick ===
+        {
+            let wt = wall_time_now(last_dt.as_ref(), now.as_secs());
+            let wt_secs = wt.to_secs();
+            if wt_secs != last_timer_tick_sec {
+                last_timer_tick_sec = wt_secs;
+                match timer_engine.tick(wt) {
+                    timer_alarm::TickEvent::Triggered(kind) => {
+                        if let Some(alert) = timer_engine.ringing.as_ref() {
+                            println!(
+                                "[ALM] triggered {:?}: {} ({})",
+                                kind,
+                                alert.title.as_str(),
+                                alert.subtitle.as_str()
+                            );
+                            // If a framebuffer game owns the panel, suspend it
+                            // cleanly so the Slint AlertOverlay can appear.
+                            if fb.is_some() {
+                                alert_resume_app = Some(app_state);
+                                sessions.suspend(app_state);
+                                fb = None;
+                                shell.resume_scene();
+                                app_state = AppState::Watchface;
+                            }
+                            // Wake to bright from ANY sleep state.
+                            if screen_state < 3 {
+                                if screen_state == 0 {
+                                    display.display_on();
+                                    Timer::after(Duration::from_millis(20)).await;
+                                }
+                                display.set_brightness(brightness);
+                                screen_state = 3;
+                                next_flush = now;
+                                shell.set_aod(false);
+                            }
+                            last_interaction = Instant::now();
+                            alert_lit = true;
+                            alert_next_pulse = now + Duration::from_millis(900);
+                            // Pre-arm amp now; defer the first chime slightly so
+                            // the full-screen alert repaint never starves DMA.
+                            audio_out::prearm_amp();
+                            audio_out::service_amp(&mut amp_en, &mut audio_codec);
+                            alert_next_chime = now + Duration::from_millis(250);
+                            shell.set_alert(
+                                true,
+                                kind == timer_alarm::AlertKind::Alarm,
+                                alert.title.as_str(),
+                                alert.subtitle.as_str(),
+                                alert_lit,
+                            );
+                            shell.request_redraw();
+                        }
+                        if timer_engine.take_alarms_dirty() {
+                            alarms_save(flash, config_offset, &timer_engine).await;
+                            shell.set_alarms(&timer_engine);
+                        }
+                    }
+                    timer_alarm::TickEvent::TimedOut(kind) => {
+                        println!("[ALM] alert timed out ({kind:?})");
+                        shell.set_alert(false, false, "", "", false);
+                        let (title, body) = match kind {
+                            timer_alarm::AlertKind::Timer => ("Timer finished", "Countdown ended"),
+                            timer_alarm::AlertKind::Alarm => ("Missed alarm", "Alarm timed out"),
+                        };
+                        crate::notify::push(crate::notify::Source::System, title, body);
+                        if let Some(app) = alert_resume_app.take() {
+                            shell.req.launch.set(Some(app));
+                        }
+                    }
+                    timer_alarm::TickEvent::None => {}
+                }
+                // Update watchface badge & live timer screen at 1 Hz.
+                match timer_engine.watchface_badge(wt) {
+                    Some((text, running)) => shell.set_timer_badge(text.as_str(), running),
+                    None => shell.set_timer_badge("", false),
+                }
+                if app_state == AppState::Timers {
+                    push_timers_ui(
+                        &shell,
+                        &timer_engine,
+                        &mut timer_selected_id,
+                        timer_custom_mins,
+                        wt_secs,
+                    );
+                }
+            }
+            // While ringing: keep the screen awake, pulse visual indicator, and
+            // replay the chime periodically.
+            if timer_engine.is_ringing() {
+                last_interaction = now;
+                if now >= alert_next_pulse {
+                    alert_lit = !alert_lit;
+                    shell.set_alert_lit(alert_lit);
+                    alert_next_pulse = now + Duration::from_millis(900);
+                }
+                if now >= alert_next_chime {
+                    if !muted {
+                        let _ = audio_out::play_chime();
+                        audio_out::service_amp(&mut amp_en, &mut audio_codec);
+                    }
+                    alert_next_chime = now + Duration::from_millis(3500);
+                }
+            }
         }
 
         // === Pedometer ===
@@ -3724,7 +3964,17 @@ async fn main(_spawner: Spawner) -> ! {
                     // Short press = released before the long threshold, wasn't a
                     // wake, and past a small debounce (spurious sub-40ms blips).
                     if !boot_long_fired && !boot_wake_consumed && held >= 40 {
-                        pending_button = Some(boot_short);
+                        if timer_engine.is_ringing() {
+                            // Physical BOOT tap dismisses a ringing timer/alarm immediately.
+                            timer_engine.dismiss_ringing();
+                            shell.set_alert(false, false, "", "", false);
+                            if let Some(app) = alert_resume_app.take() {
+                                shell.req.launch.set(Some(app));
+                            }
+                            println!("[ALM] dismissed via BOOT button");
+                        } else {
+                            pending_button = Some(boot_short);
+                        }
                     }
                     boot_press_start = None;
                 }
@@ -3909,6 +4159,7 @@ async fn main(_spawner: Spawner) -> ! {
         // One-shot NTP handoff from the burst: main owns the RTC + mesh, so
         // the time is APPLIED here (the socket query ran in net_task).
         if let Some(unix) = crate::net::net_task::take_ntp_unix() {
+            let old_wall = wall_time_now(last_dt.as_ref(), now.as_secs()).to_secs();
             let (h, m, s) = set_rtc_from_unix(&mut rtc, unix);
             println!("[NTP] {h:02}:{m:02}:{s:02} (US Eastern), unix={unix}");
             sync_src = "ntp";
@@ -3916,6 +4167,8 @@ async fn main(_spawner: Spawner) -> ! {
             mesh.set_time_authoritative(unix, now.as_secs());
             if let Ok(dt) = rtc.get_time() {
                 last_dt = Some(dt);
+                let new_wall = wall_time_now(last_dt.as_ref(), now.as_secs()).to_secs();
+                timer_engine.on_clock_jump(old_wall, new_wall);
             }
             println!("[NTP] synced - RTC set, mesh authority claimed");
         }
@@ -4385,6 +4638,7 @@ async fn main(_spawner: Spawner) -> ! {
                     .await;
                     match event {
                         Some(MeshEvent::TimeAdopted { unix, from_id }) => {
+                            let old_wall = wall_time_now(last_dt.as_ref(), now.as_secs()).to_secs();
                             let (h, m, s) = set_rtc_from_unix(&mut rtc, unix);
                             sync_src = "mesh";
                             last_sync = now;
@@ -4393,6 +4647,8 @@ async fn main(_spawner: Spawner) -> ! {
                             );
                             if let Ok(dt) = rtc.get_time() {
                                 last_dt = Some(dt);
+                                let new_wall = wall_time_now(last_dt.as_ref(), now.as_secs()).to_secs();
+                                timer_engine.on_clock_jump(old_wall, new_wall);
                             }
                         }
                         // CFG `S`: apply live + persist. EDGE-TRIGGERED save —
@@ -4960,6 +5216,7 @@ async fn main(_spawner: Spawner) -> ! {
             | AppState::Story
             | AppState::Sound
             | AppState::Theme
+            | AppState::Timers
             | AppState::Settings => {
                 // Just came back from an app that painted straight to the panel
                 // (bypassing Slint) — force one full repaint so we don't sit on a
@@ -4979,6 +5236,7 @@ async fn main(_spawner: Spawner) -> ! {
                         | AppState::Story
                         | AppState::Sound
                         | AppState::Theme
+                        | AppState::Timers
                         | AppState::Settings
                 ) {
                     // Returning from a game: the Slint scene was dropped on launch
@@ -5507,6 +5765,230 @@ async fn main(_spawner: Spawner) -> ! {
                 if shell.req.ping_pulse_tap.take() {
                     shell.ping_pulse_dismiss();
                 }
+
+                // === Timers & Alarms UI actions ===
+                {
+                    let wt = wall_time_now(last_dt.as_ref(), now.as_secs());
+                    let wt_secs = wt.to_secs();
+                    let mut timers_ui_dirty = false;
+                    let mut alarms_ui_dirty = false;
+
+                    if shell.req.alert_dismiss.take() {
+                        timer_engine.dismiss_ringing();
+                        shell.set_alert(false, false, "", "", false);
+                        if let Some(app) = alert_resume_app.take() {
+                            shell.req.launch.set(Some(app));
+                        }
+                        timers_ui_dirty = true;
+                    }
+                    if shell.req.alert_snooze.take() {
+                        timer_engine.snooze_ringing(wt_secs);
+                        shell.set_alert(false, false, "", "", false);
+                        if let Some(app) = alert_resume_app.take() {
+                            shell.req.launch.set(Some(app));
+                        }
+                        timers_ui_dirty = true;
+                        alarms_ui_dirty = true;
+                    }
+                    if shell.req.timer_badge_tap.take() {
+                        shell.set_timers_tab(if timer_engine.has_any_timer() { 0 } else { 1 });
+                        shell.set_timers_view(0);
+                        shell.req.launch.set(Some(AppState::Timers));
+                    }
+                    if let Some(secs) = shell.req.timer_start_preset.take() {
+                        if let Ok(id) = timer_engine.start_timer(secs.max(1) as u32, "", wt_secs) {
+                            timer_selected_id = id;
+                            shell.set_timers_tab(0);
+                            shell.set_timers_view(0);
+                            timers_ui_dirty = true;
+                        }
+                    }
+                    if let Some(delta) = shell.req.timer_custom_step.take() {
+                        let next = (timer_custom_mins as i32 + delta).clamp(1, 120) as u16;
+                        timer_custom_mins = next;
+                        timers_ui_dirty = true;
+                    }
+                    if shell.req.timer_custom_start.take() {
+                        let secs = timer_custom_mins as u32 * 60;
+                        if let Ok(id) = timer_engine.start_timer(secs, "", wt_secs) {
+                            timer_selected_id = id;
+                            shell.set_timers_tab(0);
+                            shell.set_timers_view(0);
+                            timers_ui_dirty = true;
+                        }
+                    }
+                    if let Some(id) = shell.req.timer_select.take() {
+                        if (1..=timer_alarm::MAX_TIMERS as i32).contains(&id) {
+                            timer_selected_id = id as u8;
+                            timers_ui_dirty = true;
+                        }
+                    }
+                    if shell.req.timer_toggle_pause.take() && timer_selected_id > 0 {
+                        let _ = timer_engine.toggle_timer(timer_selected_id, wt_secs);
+                        timers_ui_dirty = true;
+                    }
+                    if shell.req.timer_add_min.take() && timer_selected_id > 0 {
+                        let _ = timer_engine.add_timer_secs(timer_selected_id, 60, wt_secs);
+                        timers_ui_dirty = true;
+                    }
+                    if shell.req.timer_cancel.take() && timer_selected_id > 0 {
+                        let _ = timer_engine.cancel_timer(timer_selected_id);
+                        timers_ui_dirty = true;
+                    }
+                    if shell.req.timer_open_add.take() {
+                        shell.set_timers_tab(0);
+                        shell.set_timers_view(1);
+                    }
+                    if let Some(idx) = shell.req.alarm_toggle.take() {
+                        if idx >= 0 && timer_engine.toggle_alarm(idx as usize).is_ok() {
+                            alarms_ui_dirty = true;
+                        }
+                    }
+                    if let Some(idx) = shell.req.alarm_open_edit.take() {
+                        if idx >= 0
+                            && (idx as usize) < timer_alarm::MAX_ALARMS
+                            && timer_engine.alarms[idx as usize].used
+                        {
+                            let a = &timer_engine.alarms[idx as usize];
+                            alarm_edit_idx = idx;
+                            alarm_edit_hour = a.hour;
+                            alarm_edit_min = a.minute;
+                            alarm_edit_days = a.days;
+                        } else {
+                            alarm_edit_idx = -1;
+                            alarm_edit_hour = 8;
+                            alarm_edit_min = 30;
+                            alarm_edit_days = timer_alarm::DayMask::WEEKDAYS;
+                        }
+                        shell.set_alarm_editor(
+                            alarm_edit_idx,
+                            alarm_edit_hour,
+                            alarm_edit_min,
+                            alarm_edit_days,
+                            alarm_edit_step,
+                        );
+                        shell.set_timers_tab(1);
+                        shell.set_timers_view(2);
+                    }
+                    if let Some(d) = shell.req.alarm_edit_hour_step.take() {
+                        alarm_edit_hour = (alarm_edit_hour as i32 + d).rem_euclid(24) as u8;
+                        shell.set_alarm_editor(
+                            alarm_edit_idx,
+                            alarm_edit_hour,
+                            alarm_edit_min,
+                            alarm_edit_days,
+                            alarm_edit_step,
+                        );
+                    }
+                    if let Some(d) = shell.req.alarm_edit_min_step.take() {
+                        let delta = d * alarm_edit_step as i32;
+                        alarm_edit_min = (alarm_edit_min as i32 + delta).rem_euclid(60) as u8;
+                        shell.set_alarm_editor(
+                            alarm_edit_idx,
+                            alarm_edit_hour,
+                            alarm_edit_min,
+                            alarm_edit_days,
+                            alarm_edit_step,
+                        );
+                    }
+                    if shell.req.alarm_edit_step_toggle.take() {
+                        alarm_edit_step = if alarm_edit_step == 5 { 1 } else { 5 };
+                        shell.set_alarm_editor(
+                            alarm_edit_idx,
+                            alarm_edit_hour,
+                            alarm_edit_min,
+                            alarm_edit_days,
+                            alarm_edit_step,
+                        );
+                    }
+                    if let Some(day) = shell.req.alarm_edit_day_toggle.take() {
+                        if (0..7).contains(&day) {
+                            alarm_edit_days = alarm_edit_days.toggle_day(day as u8);
+                            shell.set_alarm_editor(
+                                alarm_edit_idx,
+                                alarm_edit_hour,
+                                alarm_edit_min,
+                                alarm_edit_days,
+                                alarm_edit_step,
+                            );
+                        }
+                    }
+                    if let Some(preset) = shell.req.alarm_edit_preset.take() {
+                        alarm_edit_days = match preset {
+                            0 => timer_alarm::DayMask::ONCE,
+                            1 => timer_alarm::DayMask::WEEKDAYS,
+                            _ => timer_alarm::DayMask::DAILY,
+                        };
+                        shell.set_alarm_editor(
+                            alarm_edit_idx,
+                            alarm_edit_hour,
+                            alarm_edit_min,
+                            alarm_edit_days,
+                            alarm_edit_step,
+                        );
+                    }
+                    if shell.req.alarm_edit_save.take() {
+                        let ok = if alarm_edit_idx >= 0 {
+                            timer_engine
+                                .update_alarm(
+                                    alarm_edit_idx as usize,
+                                    alarm_edit_hour,
+                                    alarm_edit_min,
+                                    alarm_edit_days,
+                                    true,
+                                    None,
+                                )
+                                .is_ok()
+                        } else {
+                            timer_engine
+                                .set_alarm(alarm_edit_hour, alarm_edit_min, alarm_edit_days, "")
+                                .is_ok()
+                        };
+                        if ok {
+                            alarms_ui_dirty = true;
+                        }
+                        shell.set_timers_tab(1);
+                        shell.set_timers_view(0);
+                    }
+                    if shell.req.alarm_edit_delete.take() {
+                        if alarm_edit_idx >= 0
+                            && timer_engine.delete_alarm(alarm_edit_idx as usize).is_ok()
+                        {
+                            alarms_ui_dirty = true;
+                        }
+                        shell.set_timers_tab(1);
+                        shell.set_timers_view(0);
+                    }
+                    if shell.req.timers_back.take() {
+                        if shell.timers_view() != 0 {
+                            shell.set_timers_view(0);
+                        } else {
+                            shell.set_timers_open(false);
+                            app_state = AppState::Watchface;
+                        }
+                    }
+
+                    if timer_engine.take_alarms_dirty() {
+                        alarms_save(flash, config_offset, &timer_engine).await;
+                        alarms_ui_dirty = true;
+                    }
+                    if alarms_ui_dirty {
+                        shell.set_alarms(&timer_engine);
+                    }
+                    if timers_ui_dirty || alarms_ui_dirty {
+                        push_timers_ui(
+                            &shell,
+                            &timer_engine,
+                            &mut timer_selected_id,
+                            timer_custom_mins,
+                            wt_secs,
+                        );
+                        match timer_engine.watchface_badge(wt) {
+                            Some((text, running)) => shell.set_timer_badge(text.as_str(), running),
+                            None => shell.set_timer_badge("", false),
+                        }
+                    }
+                }
                 // #58 pop-over-everything: if a ping SUSPENDED a fb game to take
                 // the panel, resume it the instant the pulse ends (tap, swipe,
                 // OR the ~4s auto-dismiss — all observed through the one
@@ -5961,12 +6443,45 @@ async fn main(_spawner: Spawner) -> ! {
                     voice_answered = false;
                     shell.set_voice_state(6); // thinking
                     shell.render(&mut display);
-                    let result = match try_pin(ask::answer(stack, question.as_str(), &mut tapped)) {
+                    let ask_wt = wall_time_now(last_dt.as_ref(), Instant::now().as_secs());
+                    let ask_sched = timer_engine.encode_schedule(ask_wt.to_secs());
+                    let result = match try_pin(ask::answer(
+                        stack,
+                        question.as_str(),
+                        ask_sched.as_str(),
+                        &mut tapped,
+                    )) {
                         Some(answer) => answer.await,
                         None => Err("Out of memory - close a game"),
                     };
                     match result {
-                        Ok(Some(answer)) => {
+                        Ok(Some(reply)) => {
+                            if let Some(cmds) = reply.cmds.as_deref() {
+                                let apply_wt = wall_time_now(last_dt.as_ref(), Instant::now().as_secs());
+                                let sum = timer_engine.apply_watch_cmds(cmds, apply_wt.to_secs());
+                                println!(
+                                    "[ASK] applied {} watch cmd(s) (timers={} alarms={})",
+                                    sum.applied, sum.timers_changed, sum.alarms_dirty
+                                );
+                                if timer_engine.take_alarms_dirty() || sum.alarms_dirty {
+                                    alarms_save(flash, config_offset, &timer_engine).await;
+                                    shell.set_alarms(&timer_engine);
+                                }
+                                if sum.timers_changed || sum.alarms_dirty {
+                                    push_timers_ui(
+                                        &shell,
+                                        &timer_engine,
+                                        &mut timer_selected_id,
+                                        timer_custom_mins,
+                                        apply_wt.to_secs(),
+                                    );
+                                    match timer_engine.watchface_badge(apply_wt) {
+                                        Some((text, running)) => shell.set_timer_badge(text.as_str(), running),
+                                        None => shell.set_timer_badge("", false),
+                                    }
+                                }
+                            }
+                            let answer = reply.text;
                             shell.set_voice_answer(&answer);
                             voice_answered = true;
                             #[cfg(feature = "tts")]
@@ -7364,6 +7879,19 @@ async fn main(_spawner: Spawner) -> ! {
                         // Right-swipe closes via the OVERLAYS table (Flag close).
                         shell.set_theme_open(true);
                         app_state = AppState::Theme;
+                    } else if target == AppState::Timers {
+                        let wt = wall_time_now(last_dt.as_ref(), now.as_secs());
+                        push_timers_ui(
+                            &shell,
+                            &timer_engine,
+                            &mut timer_selected_id,
+                            timer_custom_mins,
+                            wt.to_secs(),
+                        );
+                        shell.set_alarms(&timer_engine);
+                        shell.set_timers_view(0);
+                        shell.set_timers_open(true);
+                        app_state = AppState::Timers;
                     } else if target == AppState::Settings {
                         // Settings hub (v0.9.0, #49): a Slint overlay — the
                         // scene-resident successor of the fb Settings app.
@@ -7545,6 +8073,7 @@ async fn main(_spawner: Spawner) -> ! {
                         | AppState::Story
                         | AppState::Sound
                         | AppState::Theme
+                        | AppState::Timers
                         | AppState::Settings
                 ) {
                     if screen_state >= 2 {

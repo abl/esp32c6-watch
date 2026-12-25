@@ -6,9 +6,18 @@ import {
   DEFAULT_LOCATION,
   DEFAULT_LON,
   DEFAULT_TIMEZONE,
+  MAX_TIMER_SECS,
+  MAX_WATCH_ALARMS,
+  MAX_WATCH_TIMERS,
   effectiveTools,
   evaluateExpression,
+  formatDayMask,
+  formatDurationSecs,
+  formatTime12h,
   hasValidCoords,
+  parseAlarmTime,
+  parseDaysSpec,
+  sanitizeWatchLabel,
 } from "./core.js";
 
 const WMO_DESC = {
@@ -117,6 +126,83 @@ const TOOL_SPECS = {
       name: "get_minecraft_realm",
       description: "Check who is currently online on the family Minecraft Realm.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
+  manage_timer: {
+    type: "function",
+    function: {
+      name: "manage_timer",
+      description:
+        "Set, list, pause, resume, or cancel countdown timers on the wristwatch. Use action='set' with duration_seconds (e.g. 600 for a 10-minute timer), action='list' to check remaining time, or action='pause'/'resume'/'cancel'.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["set", "list", "pause", "resume", "cancel"],
+            description: "Operation to perform on the watch's countdown timers.",
+          },
+          duration_seconds: {
+            type: "integer",
+            description: "Countdown duration in seconds (1 to 86399) for action='set'. E.g. 600 for 10 minutes.",
+          },
+          label: {
+            type: "string",
+            description: "Optional short label (max 20 chars), e.g. 'Pasta' or 'Reading'.",
+          },
+          id: {
+            type: "integer",
+            description: "Optional timer slot number (1-4) for pause/resume/cancel.",
+          },
+          all: {
+            type: "boolean",
+            description: "Set true to cancel/pause/resume all active timers.",
+          },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
+    },
+  },
+  manage_alarm: {
+    type: "function",
+    function: {
+      name: "manage_alarm",
+      description:
+        "Set, list, enable, disable, or delete alarms on the wristwatch. Use action='set' with 24-hour time HH:MM (e.g. '08:30' for 8:30 AM, '20:30' for 8:30 PM) and days (e.g. ['weekdays'], ['weekends'], ['daily'], ['mon','wed','fri'], or [] for one-time).",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["set", "list", "enable", "disable", "delete"],
+            description: "Operation to perform on the watch's alarms.",
+          },
+          time: {
+            type: "string",
+            description: "Alarm time in 24-hour HH:MM (e.g. '08:30' or '19:45'). Required for action='set'; optional selector for enable/disable/delete.",
+          },
+          days: {
+            type: "array",
+            items: { type: "string" },
+            description: "Repeat schedule: ['weekdays'], ['weekends'], ['daily'], specific days ['mon','tue','wed','thu','fri','sat','sun'], or [] for a one-time alarm.",
+          },
+          label: {
+            type: "string",
+            description: "Optional short label (max 20 chars), e.g. 'Wake up' or 'School'.",
+          },
+          id: {
+            type: "integer",
+            description: "Optional alarm slot number (1-6) for enable/disable/delete.",
+          },
+          all: {
+            type: "boolean",
+            description: "Set true to enable/disable/delete all alarms.",
+          },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
     },
   },
 };
@@ -368,8 +454,216 @@ function runTime(profile, now = new Date()) {
   return { ok: true, timezone: tz, time, date };
 }
 
+function resolveTimerTarget(args, timers) {
+  if (args.all) return { wire: "*", matches: [...timers] };
+  if (args.id !== undefined && args.id !== null) {
+    const id = Number(args.id);
+    if (!Number.isInteger(id) || id < 1 || id > MAX_WATCH_TIMERS) {
+      throw new BadInput(`Timer id must be between 1 and ${MAX_WATCH_TIMERS}.`);
+    }
+    return { wire: `#${id}`, matches: timers.filter((t) => t.id === id) };
+  }
+  const label = sanitizeWatchLabel(args.label);
+  if (label) {
+    const matches = timers.filter((t) => t.label.toLowerCase() === label.toLowerCase());
+    return { wire: label, matches };
+  }
+  if (timers.length === 1) {
+    return { wire: `#${timers[0].id}`, matches: [timers[0]] };
+  }
+  if (timers.length === 0) {
+    return { wire: "*", matches: [] };
+  }
+  return { wire: "*", matches: [...timers] };
+}
+
+export function runManageTimer(args, { watchSchedule, watchCmds }) {
+  const action = String(args?.action ?? "").trim().toLowerCase();
+  const timers = watchSchedule.timers;
+
+  if (action === "list") {
+    return {
+      ok: true,
+      count: timers.length,
+      timers: timers.map((t) => ({
+        id: t.id,
+        remaining_seconds: t.remainingSeconds,
+        remaining_formatted: formatDurationSecs(t.remainingSeconds),
+        duration_seconds: t.durationSeconds,
+        paused: t.paused,
+        label: t.label,
+      })),
+    };
+  }
+
+  if (action === "set") {
+    let totalSecs = Number(args?.duration_seconds);
+    if (!Number.isFinite(totalSecs) || totalSecs <= 0) {
+      const h = Number(args?.hours ?? 0);
+      const m = Number(args?.minutes ?? 0);
+      const s = Number(args?.seconds ?? 0);
+      totalSecs = Math.round(h * 3600 + m * 60 + s);
+    } else {
+      totalSecs = Math.round(totalSecs);
+    }
+    if (!Number.isInteger(totalSecs) || totalSecs < 1 || totalSecs > MAX_TIMER_SECS) {
+      throw new BadInput("duration_seconds must be between 1 second and 23 hours 59 minutes.");
+    }
+    if (timers.length >= MAX_WATCH_TIMERS) {
+      return { ok: false, error: `All ${MAX_WATCH_TIMERS} timer slots are in use. Cancel a timer first.` };
+    }
+    const label = sanitizeWatchLabel(args?.label);
+    const usedIds = new Set(timers.map((t) => t.id));
+    let nextId = 1;
+    while (usedIds.has(nextId) && nextId <= MAX_WATCH_TIMERS) nextId++;
+    timers.push({ id: nextId, remainingSeconds: totalSecs, durationSeconds: totalSecs, paused: false, label });
+    watchCmds.push(`T+${totalSecs}|${label}`);
+    return {
+      ok: true,
+      action: "set",
+      id: nextId,
+      duration_seconds: totalSecs,
+      formatted_duration: formatDurationSecs(totalSecs),
+      label,
+    };
+  }
+
+  if (action === "pause" || action === "resume" || action === "cancel") {
+    if (!timers.length) {
+      return { ok: false, error: "There are no active timers on the watch." };
+    }
+    const { wire, matches } = resolveTimerTarget(args ?? {}, timers);
+    if (!matches.length) {
+      return { ok: false, error: "No matching timer found on the watch." };
+    }
+    const prefix = action === "pause" ? "Tp" : action === "resume" ? "Tr" : "T-";
+    watchCmds.push(`${prefix}${wire}`);
+    if (action === "cancel") {
+      const dropIds = new Set(matches.map((m) => m.id));
+      watchSchedule.timers = timers.filter((t) => !dropIds.has(t.id));
+    } else {
+      for (const m of matches) m.paused = action === "pause";
+    }
+    return { ok: true, action, affected: matches.length };
+  }
+
+  throw new BadInput("action must be one of: set, list, pause, resume, cancel.");
+}
+
+function resolveAlarmTarget(args, alarms) {
+  if (args.all) return { wire: "*", matches: [...alarms] };
+  if (args.id !== undefined && args.id !== null) {
+    const id = Number(args.id);
+    if (!Number.isInteger(id) || id < 1 || id > MAX_WATCH_ALARMS) {
+      throw new BadInput(`Alarm id must be between 1 and ${MAX_WATCH_ALARMS}.`);
+    }
+    return { wire: `#${id}`, matches: alarms.filter((a) => a.id === id) };
+  }
+  if (typeof args.time === "string" && args.time.trim()) {
+    const parsed = parseAlarmTime(args.time);
+    return {
+      wire: parsed.hhmm,
+      matches: alarms.filter((a) => a.hour === parsed.hour && a.minute === parsed.minute),
+    };
+  }
+  const label = sanitizeWatchLabel(args.label);
+  if (label) {
+    return {
+      wire: label,
+      matches: alarms.filter((a) => a.label.toLowerCase() === label.toLowerCase()),
+    };
+  }
+  if (alarms.length === 1) {
+    return { wire: `#${alarms[0].id}`, matches: [alarms[0]] };
+  }
+  return { wire: "*", matches: [] };
+}
+
+export function runManageAlarm(args, { watchSchedule, watchCmds }) {
+  const action = String(args?.action ?? "").trim().toLowerCase();
+  const alarms = watchSchedule.alarms;
+
+  if (action === "list") {
+    return {
+      ok: true,
+      count: alarms.length,
+      alarms: alarms.map((a) => ({
+        id: a.id,
+        time: a.time,
+        time_12h: a.time12h,
+        days: a.days,
+        enabled: a.enabled,
+        label: a.label,
+      })),
+    };
+  }
+
+  if (action === "set") {
+    if (!args?.time) throw new BadInput("time (HH:MM) is required to set an alarm.");
+    const { hour, minute, hhmm } = parseAlarmTime(args.time);
+    const { mask, label: daysLabel } = parseDaysSpec(args?.days);
+    const label = sanitizeWatchLabel(args?.label);
+    const existing = alarms.find((a) => a.hour === hour && a.minute === minute && a.mask === mask);
+    if (!existing && alarms.length >= MAX_WATCH_ALARMS) {
+      return { ok: false, error: `All ${MAX_WATCH_ALARMS} alarm slots are full. Delete an alarm first.` };
+    }
+    const maskHex = mask.toString(16).padStart(2, "0");
+    watchCmds.push(`A+${hhmm}:${maskHex}|${label}`);
+    if (existing) {
+      existing.enabled = true;
+      if (label) existing.label = label;
+    } else {
+      alarms.push({
+        id: alarms.length + 1,
+        hour,
+        minute,
+        time: hhmm,
+        time12h: formatTime12h(hour, minute),
+        mask,
+        days: daysLabel,
+        enabled: true,
+        label,
+      });
+    }
+    return {
+      ok: true,
+      action: "set",
+      time: hhmm,
+      time_12h: formatTime12h(hour, minute),
+      days: daysLabel,
+      days_mask: maskHex,
+      label,
+    };
+  }
+
+  if (action === "enable" || action === "disable" || action === "delete") {
+    if (!alarms.length) {
+      return { ok: false, error: "There are no alarms set on the watch." };
+    }
+    const { wire, matches } = resolveAlarmTarget(args ?? {}, alarms);
+    if (!matches.length) {
+      return { ok: false, error: "No matching alarm found on the watch." };
+    }
+    const prefix = action === "enable" ? "Ae" : action === "disable" ? "Ad" : "A-";
+    watchCmds.push(`${prefix}${wire}`);
+    if (action === "delete") {
+      const dropIds = new Set(matches.map((m) => m.id));
+      watchSchedule.alarms = alarms.filter((a) => !dropIds.has(a.id)).map((a, i) => ({ ...a, id: i + 1 }));
+    } else {
+      for (const m of matches) m.enabled = action === "enable";
+    }
+    return { ok: true, action, affected: matches.length };
+  }
+
+  throw new BadInput("action must be one of: set, list, enable, disable, delete.");
+}
+
 /** Execute one allowlisted tool call and return a JSON-serializable result object. */
-export async function executeTool(name, rawArgs, { profile, agent, realmMonitor = null, turnId, traceId, withSpan }) {
+export async function executeTool(
+  name,
+  rawArgs,
+  { profile, agent, realmMonitor = null, watchSchedule = null, watchCmds = null, turnId, traceId, withSpan },
+) {
   const allowed = effectiveTools(profile);
   if (!allowed.includes(name)) {
     return { ok: false, error: `Tool '${name}' is not enabled for this watch.` };
@@ -439,6 +733,25 @@ export async function executeTool(name, rawArgs, { profile, agent, realmMonitor 
         const res = await realmMonitor.getStatusForTool();
         span?.setAttribute("realm.connected", Boolean(res.connected));
         span?.setAttribute("realm.online_count", Number(res.online_count ?? 0));
+        return res;
+      }
+      if (name === "manage_timer") {
+        const sched = watchSchedule ?? { timers: [], alarms: [] };
+        const cmds = watchCmds ?? [];
+        const res = runManageTimer(args, { watchSchedule: sched, watchCmds: cmds });
+        span?.setAttribute("timer.action", String(args.action ?? ""));
+        span?.setAttribute("timer.ok", Boolean(res.ok));
+        if (res.duration_seconds) span?.setAttribute("timer.duration_seconds", res.duration_seconds);
+        return res;
+      }
+      if (name === "manage_alarm") {
+        const sched = watchSchedule ?? { timers: [], alarms: [] };
+        const cmds = watchCmds ?? [];
+        const res = runManageAlarm(args, { watchSchedule: sched, watchCmds: cmds });
+        span?.setAttribute("alarm.action", String(args.action ?? ""));
+        span?.setAttribute("alarm.ok", Boolean(res.ok));
+        if (res.time) span?.setAttribute("alarm.time", res.time);
+        if (res.days) span?.setAttribute("alarm.days", res.days);
         return res;
       }
       return { ok: false, error: `Unknown tool '${name}'.` };

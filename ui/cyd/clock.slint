@@ -1,4 +1,5 @@
 import { Theme } from "../slint/theme.slint";
+import { PressTile } from "../slint/controls.slint";
 import { Geom } from "geom.slint";
 import { CydChip } from "controls_cyd.slint";
 
@@ -72,9 +73,12 @@ export component ClockPage {
     in property <int> fam-mood;    // 0 idle 1 happy 2 hungry 3 sleeping
     in property <int> fam-hunger;  // 0 full 1 peckish 2 hungry
     in property <int> fam-stage;   // 0 egg 1 hatchling 2 juvenile 3 adult
+    in property <string> timer-badge: "";
+    in property <bool> timer-badge-running: false;
     callback cpu-tap();
     callback gyro-tap();
     callback apps-tap();
+    callback timer-badge-tap();
 
     // --- Time hero -----------------------------------------------------------
     // LEFT-ANCHORED, not centred. Centring would read the Text's own intrinsic
@@ -100,6 +104,25 @@ export component ClockPage {
         color: Theme.accent;
         font-size: Geom.t-big;
         font-weight: 600;
+    }
+
+    // Active timer / next alarm chip
+    PressTile {
+        visible: root.timer-badge != "";
+        x: 192px;
+        y: root.fam-known ? 34px : 114px;
+        width: 82px;
+        height: root.fam-known ? 24px : 36px;
+        border-radius: 12px;
+        rest-background: root.timer-badge-running ? Theme.accent-bg : Theme.panel;
+        clicked => { root.timer-badge-tap(); }
+        Text {
+            x: 2px; y: 0; width: parent.width - 4px; height: parent.height;
+            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+            text: root.timer-badge;
+            color: root.timer-badge-running ? Theme.accent : Theme.soft;
+            font-size: 12px; font-weight: 600;
+        }
     }
 
     // --- Date ----------------------------------------------------------------

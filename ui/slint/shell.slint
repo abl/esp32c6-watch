@@ -1,4 +1,4 @@
-import { Theme, PeerRow, WifiNet } from "theme.slint";
+import { Theme, PeerRow, WifiNet, AlarmRow } from "theme.slint";
 import { RadioDot, IconButton } from "controls.slint";
 import { ClockPage } from "clock.slint";
 import { SensorsPage } from "sensors.slint";
@@ -21,6 +21,7 @@ import { PowerMenu } from "power_menu.slint";
 import { SwitcherOverlay } from "switcher.slint";
 import { ShadeOverlay, NotifCard } from "shade.slint";
 import { VolumeOverlay } from "volume.slint";
+import { TimersOverlay, AlertOverlay } from "timers.slint";
 
 // Re-export so the generated Rust module keeps exposing `PeerRow`
 // (slint_shell.rs constructs it) now that the struct lives in theme.slint.
@@ -30,7 +31,7 @@ import { VolumeOverlay } from "volume.slint";
 // `ui.global::<Theme>().set_scheme(n)` (theme picker + boot restore).
 // NotifCard rides along for the same reason (slint_shell.rs builds the
 // notification-shade rows from the Rust ring).
-export { PeerRow, ClimateCard, LauncherTile, Theme, WifiNet, SpecBand, NotifCard }
+export { PeerRow, ClimateCard, LauncherTile, Theme, WifiNet, SpecBand, NotifCard, AlarmRow }
 
 export component WatchShell inherits Window {
     width: 410px;
@@ -54,6 +55,9 @@ export component WatchShell inherits Window {
     in property <int> fam-mood: 0;
     in property <int> fam-hunger: 0;
     in property <int> fam-stage: 0;
+    // Active timer / next armed alarm badge on the clock face
+    in property <string> timer-badge: "";
+    in property <bool> timer-badge-running: false;
 
     // sensors page (live at 100ms while showing)
     in property <string> accel-text: "--";
@@ -293,6 +297,33 @@ export component WatchShell inherits Window {
     in-out property <bool> power-menu-open: false;
     in property <bool> vbus-on: false;
 
+    // Timers & Alarms overlay + full-screen ringing Alert overlay
+    in-out property <bool> timers-open: false;
+    in-out property <int> timers-tab: 0;
+    in-out property <int> timers-view: 0;
+    in property <bool> timer-has-active: false;
+    in property <int> timer-active-id: 0;
+    in property <int> timer-count: 0;
+    in property <int> timer-slots-mask: 0;
+    in property <string> timer-display: "10:00";
+    in property <string> timer-label: "";
+    in property <float> timer-progress: 0.0;
+    in property <bool> timer-paused: false;
+    in property <int> timer-custom-mins: 10;
+    in property <[AlarmRow]> alarm-rows: [];
+    in property <int> alarm-count: 0;
+    in-out property <int> alarm-page: 0;
+    in property <int> alarm-edit-idx: -1;
+    in property <int> alarm-edit-days: 62;
+    in property <int> alarm-edit-step: 5;
+    in property <string> alarm-edit-time-text: "8:30 AM";
+    in property <string> alarm-edit-days-text: "Weekdays";
+    in property <bool> alert-open: false;
+    in property <bool> alert-is-alarm: false;
+    in property <string> alert-title: "";
+    in property <string> alert-subtitle: "";
+    in property <bool> alert-lit: false;
+
     // --- callbacks (drained by the Rust loop via request cells) ---
     callback brightness-changed(float);
     callback wifi-tap();
@@ -363,6 +394,28 @@ export component WatchShell inherits Window {
     callback open-shade();
     callback notif-dismiss(int);
     callback notif-clear();
+    // Timers & Alarms callbacks
+    callback timer-badge-tap();
+    callback timer-start-preset(int);
+    callback timer-custom-step(int);
+    callback timer-custom-start();
+    callback timer-select(int);
+    callback timer-toggle-pause();
+    callback timer-add-min();
+    callback timer-cancel();
+    callback timer-open-add();
+    callback alarm-toggle(int);
+    callback alarm-open-edit(int);
+    callback alarm-edit-hour-step(int);
+    callback alarm-edit-min-step(int);
+    callback alarm-edit-step-toggle();
+    callback alarm-edit-day-toggle(int);
+    callback alarm-edit-preset(int);
+    callback alarm-edit-save();
+    callback alarm-edit-delete();
+    callback timers-back();
+    callback alert-dismiss();
+    callback alert-snooze();
 
     in-out property <float> brightness: 0.8;
     // DORMANT on this board: the CYD scene's CydBacklightToggle needs its
@@ -422,6 +475,7 @@ export component WatchShell inherits Window {
         || root.wled-open || root.hunt-open || root.energy-open
         || root.climate-open || root.lights-open || root.ping-open
         || root.ask-open || root.message-open || root.mic-open || root.theme-open
+        || root.timers-open || root.alert-open
         || root.power-menu-open || root.aod;
 
     // Still excluded: `volume-overlay-open` — it is a 320x132 HUD card, not a
@@ -512,9 +566,12 @@ export component WatchShell inherits Window {
             fam-mood: root.fam-mood;
             fam-hunger: root.fam-hunger;
             fam-stage: root.fam-stage;
+            timer-badge: root.timer-badge;
+            timer-badge-running: root.timer-badge-running;
             cpu-tap => { root.cpu-tap(); }
             gyro-tap => { root.gyro-tap(); }
             apps-tap => { root.launcher-open = true; }
+            timer-badge-tap => { root.timer-badge-tap(); }
         }
 
         SensorsPage {
@@ -1006,6 +1063,48 @@ export component WatchShell inherits Window {
         close => { root.theme-open = false; }
     }
 
+    // ==================== Timers & Alarms overlay ====================
+    if root.timers-open: TimersOverlay {
+        width: 100%; height: 100%;
+        tab <=> root.timers-tab;
+        view <=> root.timers-view;
+        has-active: root.timer-has-active;
+        active-id: root.timer-active-id;
+        timer-count: root.timer-count;
+        slots-mask: root.timer-slots-mask;
+        timer-display: root.timer-display;
+        timer-label: root.timer-label;
+        timer-progress: root.timer-progress;
+        timer-paused: root.timer-paused;
+        custom-mins: root.timer-custom-mins;
+        alarm-rows: root.alarm-rows;
+        alarm-count: root.alarm-count;
+        alarm-page <=> root.alarm-page;
+        edit-idx: root.alarm-edit-idx;
+        edit-days: root.alarm-edit-days;
+        edit-step: root.alarm-edit-step;
+        edit-time-text: root.alarm-edit-time-text;
+        edit-days-text: root.alarm-edit-days-text;
+        start-preset(s) => { root.timer-start-preset(s); }
+        custom-step(d) => { root.timer-custom-step(d); }
+        custom-start => { root.timer-custom-start(); }
+        select-timer(id) => { root.timer-select(id); }
+        toggle-pause => { root.timer-toggle-pause(); }
+        add-min => { root.timer-add-min(); }
+        cancel-timer => { root.timer-cancel(); }
+        open-add-timer => { root.timer-open-add(); }
+        alarm-toggle(i) => { root.alarm-toggle(i); }
+        alarm-open-edit(i) => { root.alarm-open-edit(i); }
+        edit-hour-step(d) => { root.alarm-edit-hour-step(d); }
+        edit-min-step(d) => { root.alarm-edit-min-step(d); }
+        edit-step-toggle => { root.alarm-edit-step-toggle(); }
+        edit-day-toggle(d) => { root.alarm-edit-day-toggle(d); }
+        edit-preset(p) => { root.alarm-edit-preset(p); }
+        edit-save => { root.alarm-edit-save(); }
+        edit-delete => { root.alarm-edit-delete(); }
+        back => { root.timers-back(); }
+    }
+
     // ==================== Settings hub (v0.9.0) ====================
     if root.settings-open: SettingsHub {
         width: 100%; height: 100%;
@@ -1119,6 +1218,19 @@ export component WatchShell inherits Window {
         from: root.ping-pulse-from;
         lit: root.ping-pulse-lit;
         dismissed => { root.ping-pulse-tap(); }
+    }
+
+    // ==================== Ringing Timer/Alarm Alert ====================
+    // Above every overlay and modal (a ringing timer/alarm must land wherever
+    // you are) and below AOD (main.rs wakes screen to bright before arming).
+    if root.alert-open: AlertOverlay {
+        width: 100%; height: 100%;
+        is-alarm: root.alert-is-alarm;
+        title: root.alert-title;
+        subtitle: root.alert-subtitle;
+        lit: root.alert-lit;
+        dismiss => { root.alert-dismiss(); }
+        snooze => { root.alert-snooze(); }
     }
 
     // ==================== Volume HUD (#59) ====================

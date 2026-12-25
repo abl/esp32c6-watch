@@ -403,6 +403,8 @@ mic-dsp = { path = "crates/mic-dsp" }
 sigil-id = { path = "crates/sigil-id" }
 # Host-tested: spoken messages between watches (src/net/message.rs).
 say-proto = { path = "crates/say-proto" }
+# Host-tested: countdown timers, repeating alarms, flash codec, and Ask wire commands.
+timer-alarm = { path = "crates/timer-alarm" }
 # Read-aloud protocol core: notification->speech composition, JSON request
 # encoding (escapes attacker-influenced MQTT text), bridge HTTP response
 # framing, 16 kHz chunk math. Host-unit-tested; feeds src/net/voice_tts.rs.

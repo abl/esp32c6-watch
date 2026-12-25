@@ -2549,6 +2549,7 @@ dependencies = [
  "static_cell",
  "story-proto",
  "stt-proto",
+ "timer-alarm",
  "tls-core",
  "trouble-host",
  "tts-proto",
@@ -6825,6 +6826,13 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "timer-alarm"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.3",
+]
 
 [[package]]
 name = "tiny-skia"

@@ -52,19 +52,27 @@ pub const fn enabled() -> bool {
     https::has_key() && option_env!("LLM_HOST").is_some()
 }
 
+/// Answer from the assistant: spoken/display text plus optional watch-local
+/// tool commands (`watch_cmds`, e.g. timers/alarms set via `cloud/watch-agent`).
+pub struct AskReply {
+    pub text: Box<str>,
+    pub cmds: Option<Box<str>>,
+}
+
 /// Asks `question`. `Ok(None)`: `should_stop` returned true first. The answer is on the heap
 /// because the caller, the main loop, would keep it in static RAM.
 pub async fn answer(
     stack: Stack<'static>,
     question: &str,
+    schedule: &str,
     should_stop: &mut dyn FnMut() -> bool,
-) -> Result<Option<Box<str>>, &'static str> {
+) -> Result<Option<AskReply>, &'static str> {
     let stopped = async {
         while !should_stop() {
             Timer::after(LOOK).await;
         }
     };
-    match select(with_timeout(ANSWER_TIMEOUT, ask(stack, question)), stopped).await {
+    match select(with_timeout(ANSWER_TIMEOUT, ask(stack, question, schedule)), stopped).await {
         Either::First(Ok(result)) => result.map(Some),
         Either::First(Err(_)) => {
             println!("[ASK] no answer after {} s", ANSWER_TIMEOUT.as_secs());
@@ -77,7 +85,7 @@ pub async fn answer(
     }
 }
 
-async fn ask(stack: Stack<'static>, question: &str) -> Result<Box<str>, &'static str> {
+async fn ask(stack: Stack<'static>, question: &str, schedule: &str) -> Result<AskReply, &'static str> {
     let start = Instant::now();
     let mut body = String::<1400>::new();
     (|| {
@@ -88,16 +96,24 @@ async fn ask(stack: Stack<'static>, question: &str) -> Result<Box<str>, &'static
         body.push_str("\"}]}").ok()
     })()
     .ok_or("Question too long")?;
+    let sigil = crate::net::sigil::get().sigil.as_str();
+    let headers_with_sched = [
+        ("Authorization", https::AUTHORIZATION),
+        ("Content-Type", "application/json"),
+        ("User-Agent", "generic-client"),
+        ("X-Watch-Sigil", sigil),
+        ("X-Watch-Schedule", schedule),
+    ];
+    let headers: &[(&str, &str)] = if schedule.is_empty() {
+        &headers_with_sched[..4]
+    } else {
+        &headers_with_sched[..]
+    };
     let req = Request {
         host: Host::LlmGateway,
         method: "POST",
         path: "/v1/chat/completions",
-        headers: &[
-            ("Authorization", https::AUTHORIZATION),
-            ("Content-Type", "application/json"),
-            ("User-Agent", "generic-client"),
-            ("X-Watch-Sigil", crate::net::sigil::get().sigil.as_str()),
-        ],
+        headers,
         body: Some(body.as_bytes()),
         max_body: MAX_REPLY,
     };
@@ -119,8 +135,9 @@ async fn ask(stack: Stack<'static>, question: &str) -> Result<Box<str>, &'static
         }
     })?;
     let text = reply.plain();
+    let cmds = reply.cmds();
     println!(
-        "[ASK] status={} {} handshake={} first_byte={} total={} ms reply={} B answer={} B",
+        "[ASK] status={} {} handshake={} first_byte={} total={} ms reply={} B answer={} B cmds={} B",
         r.status,
         if r.tls.resumed { "resumed" } else { "full" },
         r.tls.handshake_ms,
@@ -128,10 +145,14 @@ async fn ask(stack: Stack<'static>, question: &str) -> Result<Box<str>, &'static
         start.elapsed().as_millis(),
         r.body_len,
         text.len(),
+        cmds.len(),
     );
     match r.status {
         200 if text.is_empty() => Err("The assistant had no answer"),
-        200 => Ok(text.as_str().into()),
+        200 => Ok(AskReply {
+            text: text.as_str().into(),
+            cmds: if cmds.is_empty() { None } else { Some(cmds.into()) },
+        }),
         401 | 403 => Err("Assistant key refused"),
         402 | 429 => Err("Assistant quota used up"),
         _ => Err("Assistant error"),

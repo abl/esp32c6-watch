@@ -132,6 +132,8 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
           <label><input type="checkbox" class="pf-tool" value="remember" checked> Remember</label>
           <label><input type="checkbox" class="pf-tool" value="forget" checked> Forget</label>
           <label><input type="checkbox" class="pf-tool" value="get_minecraft_realm" checked> Minecraft Realm</label>
+          <label><input type="checkbox" class="pf-tool" value="manage_timer" checked> Timers</label>
+          <label><input type="checkbox" class="pf-tool" value="manage_alarm" checked> Alarms</label>
           <label><input type="checkbox" id="pf-paused"> Paused</label>
         </div>
         <div class="row">
@@ -384,7 +386,7 @@ function fillProfileForm(p) {
   $("pf-model").value = p?.model || "";
   $("pf-prompt").value = p?.systemPrompt || "";
   $("pf-paused").checked = Boolean(p?.paused);
-  const allow = new Set(p?.allowedTools || ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm"]);
+  const allow = new Set(p?.allowedTools || ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm", "manage_timer", "manage_alarm"]);
   for (const cb of document.querySelectorAll(".pf-tool")) cb.checked = allow.has(cb.value);
 }
 

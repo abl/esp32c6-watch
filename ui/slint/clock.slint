@@ -19,9 +19,13 @@ export component ClockPage {
     in property <int> fam-mood;    // 0 idle 1 happy 2 hungry 3 sleeping
     in property <int> fam-hunger;  // 0 full 1 peckish 2 hungry
     in property <int> fam-stage;   // 0 egg 1 hatchling 2 juvenile 3 adult
+    // Active timer countdown or next armed alarm badge on the watchface
+    in property <string> timer-badge: "";
+    in property <bool> timer-badge-running: false;
     callback cpu-tap();
     callback gyro-tap();
     callback apps-tap();
+    callback timer-badge-tap();
 
     // Top date pill
     Rectangle {
@@ -41,6 +45,25 @@ export component ClockPage {
             // 20px, NOT 19 (glyph-set consolidation, v0.9.0 ROM squeeze).
             font-size: 20px;
             letter-spacing: 2px;
+        }
+    }
+
+    // Active timer / next alarm chip tucked between date pill (ends y98) and time (starts y138)
+    PressTile {
+        visible: root.timer-badge != "";
+        x: (parent.width - self.width) / 2;
+        y: 103px;
+        width: 156px;
+        height: 30px;
+        border-radius: 15px;
+        rest-background: root.timer-badge-running ? Theme.accent-bg : Theme.panel;
+        clicked => { root.timer-badge-tap(); }
+        Text {
+            x: 0; y: 0; width: parent.width; height: parent.height;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: root.timer-badge;
+            color: root.timer-badge-running ? Theme.accent : Theme.soft;
+            font-size: 14px; font-weight: 600; letter-spacing: 1px;
         }
     }
 

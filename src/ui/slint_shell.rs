@@ -189,6 +189,7 @@ const OVERLAYS: &[Overlay] = &[
     // not the swipe.
     Overlay { state: AppState::Story, is_open: WatchShell::get_story_open, set_open: WatchShell::set_story_open, close: OverlayClose::Flag },
     Overlay { state: AppState::Theme, is_open: WatchShell::get_theme_open, set_open: WatchShell::set_theme_open, close: OverlayClose::Flag },
+    Overlay { state: AppState::Timers, is_open: WatchShell::get_timers_open, set_open: WatchShell::set_timers_open, close: OverlayClose::Cell(|r| r.timers_back.set(true)) },
     // Settings hub (v0.9.0): listed for the mirror/reconcile plumbing; its
     // Right-swipe never reaches this table's close arm — handle_touch routes
     // hub swipes (page flips + sub-view back) in a dedicated branch first.
@@ -309,6 +310,28 @@ pub struct ShellRequests {
     pub notif_dismiss: Cell<Option<i32>>,
     /// Shade: CLEAR ALL pill.
     pub notif_clear: Cell<bool>,
+    // --- Timers & Alarms ---
+    pub timer_badge_tap: Cell<bool>,
+    pub timer_start_preset: Cell<Option<i32>>,
+    pub timer_custom_step: Cell<Option<i32>>,
+    pub timer_custom_start: Cell<bool>,
+    pub timer_select: Cell<Option<i32>>,
+    pub timer_toggle_pause: Cell<bool>,
+    pub timer_add_min: Cell<bool>,
+    pub timer_cancel: Cell<bool>,
+    pub timer_open_add: Cell<bool>,
+    pub alarm_toggle: Cell<Option<i32>>,
+    pub alarm_open_edit: Cell<Option<i32>>,
+    pub alarm_edit_hour_step: Cell<Option<i32>>,
+    pub alarm_edit_min_step: Cell<Option<i32>>,
+    pub alarm_edit_step_toggle: Cell<bool>,
+    pub alarm_edit_day_toggle: Cell<Option<i32>>,
+    pub alarm_edit_preset: Cell<Option<i32>>,
+    pub alarm_edit_save: Cell<bool>,
+    pub alarm_edit_delete: Cell<bool>,
+    pub timers_back: Cell<bool>,
+    pub alert_dismiss: Cell<bool>,
+    pub alert_snooze: Cell<bool>,
 }
 
 pub struct ShellUi {
@@ -359,6 +382,8 @@ pub struct ShellUi {
     /// Story inventory / equipment / appearance rows, all label+value pairs.
     story_equipment: Rc<VecModel<StorySlot>>,
     story_appearance: Rc<VecModel<StorySlot>>,
+    /// Configured alarm rows for TimersOverlay (swapped in place like mesh_model).
+    alarm_model: Rc<VecModel<AlarmRow>>,
     /// Registry idx per visible switcher slot — maps a kill-swipe's start_y
     /// (→ slot via [`switcher_slot`]) back to the app it lands on.
     switcher_rows: heapless::Vec<i32, SWITCHER_CARDS>,
@@ -436,6 +461,7 @@ impl ShellUi {
         let story_chapters: Rc<VecModel<StoryChapter>> = Rc::new(VecModel::default());
         let story_equipment: Rc<VecModel<StorySlot>> = Rc::new(VecModel::default());
         let story_appearance: Rc<VecModel<StorySlot>> = Rc::new(VecModel::default());
+        let alarm_model: Rc<VecModel<AlarmRow>> = Rc::new(VecModel::default());
         let ui = build_scene(
             &req,
             &mesh_model,
@@ -447,6 +473,7 @@ impl ShellUi {
             &story_chapters,
             &story_equipment,
             &story_appearance,
+            &alarm_model,
         );
         // First frame under ReusedBuffer must be a full paint (the panel just
         // showed fill_screen(BLACK); the renderer has no prior frame to diff
@@ -467,6 +494,7 @@ impl ShellUi {
             story_chapters,
             story_equipment,
             story_appearance,
+            alarm_model,
             switcher_rows: heapless::Vec::new(),
             line_buf: alloc::vec![Rgb565Pixel(0); WIDTH * 2],
             scratch: alloc::vec![0u16; WIDTH * 2],
@@ -603,6 +631,7 @@ impl ShellUi {
             &self.story_chapters,
             &self.story_equipment,
             &self.story_appearance,
+            &self.alarm_model,
         );
         ui.set_current_page(self.saved_page);
         // A fresh scene resets the Theme global to scheme 0; restore the active
@@ -753,6 +782,11 @@ impl ShellUi {
         }
 
         if let Some(direction) = swipe {
+            // Ringing timer/alarm alert first — swallows nav swipes while up
+            // (user dismisses or snoozes via explicit buttons or BOOT key).
+            if ui.get_alert_open() {
+                return;
+            }
             // Ping receiver pulse (#35) first — it renders above everything
             // but AOD, so while it is up ANY swipe dismisses the greeting
             // (via the request cell: the loop owns the auto-dismiss clock).
@@ -2108,6 +2142,124 @@ impl ShellUi {
         ui.set_notif_unread(n);
     }
 
+    // === Timers & Alarms ===
+
+    pub fn set_timers_open(&self, open: bool) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_timers_open(open);
+    }
+
+    pub fn set_timers_tab(&self, tab: i32) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_timers_tab(tab);
+    }
+
+    pub fn set_timers_view(&self, view: i32) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_timers_view(view);
+    }
+
+    pub fn timers_view(&self) -> i32 {
+        self.ui.as_ref().map_or(0, WatchShell::get_timers_view)
+    }
+
+    pub fn set_timer_badge(&self, text: &str, running: bool) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        if ui.get_timer_badge().as_str() != text {
+            ui.set_timer_badge(SharedString::from(text));
+        }
+        if ui.get_timer_badge_running() != running {
+            ui.set_timer_badge_running(running);
+        }
+    }
+
+    pub fn set_timer_state(
+        &self,
+        has_active: bool,
+        active_id: u8,
+        timer_count: usize,
+        slots_mask: u8,
+        display: &str,
+        label: &str,
+        progress: f32,
+        paused: bool,
+        custom_mins: u16,
+    ) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_timer_has_active(has_active);
+        ui.set_timer_active_id(active_id as i32);
+        ui.set_timer_count(timer_count as i32);
+        ui.set_timer_slots_mask(slots_mask as i32);
+        ui.set_timer_display(SharedString::from(display));
+        ui.set_timer_label(SharedString::from(label));
+        ui.set_timer_progress(progress);
+        ui.set_timer_paused(paused);
+        ui.set_timer_custom_mins(custom_mins as i32);
+    }
+
+    pub fn set_alarms(&self, engine: &timer_alarm::Engine) {
+        let mut rows: Vec<AlarmRow> = Vec::new();
+        for (idx, a) in engine.alarms.iter().enumerate() {
+            if !a.used {
+                continue;
+            }
+            let time_s = timer_alarm::format_time_12h(a.hour, a.minute);
+            let days_s = a.days.format_short();
+            let mut meta: heapless::String<48> = heapless::String::new();
+            let _ = meta.push_str(days_s.as_str());
+            if !a.label.is_empty() {
+                let _ = meta.push_str(" \u{00b7} ");
+                let _ = meta.push_str(a.label.as_str());
+            }
+            rows.push(AlarmRow {
+                time_text: SharedString::from(time_s.as_str()),
+                meta_text: SharedString::from(meta.as_str()),
+                enabled: a.enabled,
+                idx: idx as i32,
+            });
+        }
+        let count = rows.len() as i32;
+        self.alarm_model.set_vec(rows);
+        if let Some(ui) = self.ui.as_ref() {
+            ui.set_alarm_count(count);
+            if count == 0 {
+                ui.set_alarm_page(0);
+            }
+        }
+    }
+
+    pub fn set_alarm_editor(
+        &self,
+        edit_idx: i32,
+        hour: u8,
+        minute: u8,
+        days: timer_alarm::DayMask,
+        step: u8,
+    ) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        let time_s = timer_alarm::format_time_12h(hour, minute);
+        let days_s = days.format_short();
+        ui.set_alarm_edit_idx(edit_idx);
+        ui.set_alarm_edit_days(days.bits() as i32);
+        ui.set_alarm_edit_step(step as i32);
+        ui.set_alarm_edit_time_text(SharedString::from(time_s.as_str()));
+        ui.set_alarm_edit_days_text(SharedString::from(days_s.as_str()));
+    }
+
+    pub fn set_alert(&self, open: bool, is_alarm: bool, title: &str, subtitle: &str, lit: bool) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_alert_is_alarm(is_alarm);
+        ui.set_alert_title(SharedString::from(title));
+        ui.set_alert_subtitle(SharedString::from(subtitle));
+        ui.set_alert_lit(lit);
+        ui.set_alert_open(open);
+    }
+
+    pub fn set_alert_lit(&self, lit: bool) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_alert_lit(lit);
+    }
+
     /// Push the shade cards from a ring snapshot (newest first; the first
     /// [`SHADE_CARDS`] are shown, the total drives the "+N" line). Ages are
     /// formatted here — UI-layer derivation, like set_hunt's — from the same
@@ -2505,6 +2657,7 @@ fn build_scene(
     story_chapters: &Rc<VecModel<StoryChapter>>,
     story_equipment: &Rc<VecModel<StorySlot>>,
     story_appearance: &Rc<VecModel<StorySlot>>,
+    alarm_model: &Rc<VecModel<AlarmRow>>,
 ) -> WatchShell {
     let ui = WatchShell::new().expect("failed to create WatchShell");
     {
@@ -2712,6 +2865,50 @@ fn build_scene(
 
         let r = req.clone();
         ui.on_notif_clear(move || r.notif_clear.set(true));
+
+        // Timers & Alarms callbacks
+        let r = req.clone();
+        ui.on_timer_badge_tap(move || r.timer_badge_tap.set(true));
+        let r = req.clone();
+        ui.on_timer_start_preset(move |secs| r.timer_start_preset.set(Some(secs)));
+        let r = req.clone();
+        ui.on_timer_custom_step(move |delta| r.timer_custom_step.set(Some(delta)));
+        let r = req.clone();
+        ui.on_timer_custom_start(move || r.timer_custom_start.set(true));
+        let r = req.clone();
+        ui.on_timer_select(move |id| r.timer_select.set(Some(id)));
+        let r = req.clone();
+        ui.on_timer_toggle_pause(move || r.timer_toggle_pause.set(true));
+        let r = req.clone();
+        ui.on_timer_add_min(move || r.timer_add_min.set(true));
+        let r = req.clone();
+        ui.on_timer_cancel(move || r.timer_cancel.set(true));
+        let r = req.clone();
+        ui.on_timer_open_add(move || r.timer_open_add.set(true));
+        let r = req.clone();
+        ui.on_alarm_toggle(move |idx| r.alarm_toggle.set(Some(idx)));
+        let r = req.clone();
+        ui.on_alarm_open_edit(move |idx| r.alarm_open_edit.set(Some(idx)));
+        let r = req.clone();
+        ui.on_alarm_edit_hour_step(move |d| r.alarm_edit_hour_step.set(Some(d)));
+        let r = req.clone();
+        ui.on_alarm_edit_min_step(move |d| r.alarm_edit_min_step.set(Some(d)));
+        let r = req.clone();
+        ui.on_alarm_edit_step_toggle(move || r.alarm_edit_step_toggle.set(true));
+        let r = req.clone();
+        ui.on_alarm_edit_day_toggle(move |d| r.alarm_edit_day_toggle.set(Some(d)));
+        let r = req.clone();
+        ui.on_alarm_edit_preset(move |p| r.alarm_edit_preset.set(Some(p)));
+        let r = req.clone();
+        ui.on_alarm_edit_save(move || r.alarm_edit_save.set(true));
+        let r = req.clone();
+        ui.on_alarm_edit_delete(move || r.alarm_edit_delete.set(true));
+        let r = req.clone();
+        ui.on_timers_back(move || r.timers_back.set(true));
+        let r = req.clone();
+        ui.on_alert_dismiss(move || r.alert_dismiss.set(true));
+        let r = req.clone();
+        ui.on_alert_snooze(move || r.alert_snooze.set(true));
     }
     {
         // Theme picker: the tile already set Theme.scheme (instant preview); this
@@ -2729,6 +2926,7 @@ fn build_scene(
     ui.set_story_appearance(ModelRc::from(story_appearance.clone()));
     ui.set_switcher_tiles(ModelRc::from(switcher_model.clone()));
     ui.set_notif_cards(ModelRc::from(shade_model.clone()));
+    ui.set_alarm_rows(ModelRc::from(alarm_model.clone()));
     // Launcher pages are built once from the app registry (single source of
     // truth) — static per boot, so plain VecModels the scene owns are enough.
     // (The old Flickable + content-height plumbing is gone with the paged

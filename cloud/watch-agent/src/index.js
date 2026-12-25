@@ -13,6 +13,7 @@ import {
   isQuietHours,
   localParts,
   normalizeSigil,
+  parseWatchSchedule,
   validateMemoryInput,
   validateProfile,
 } from "./core.js";
@@ -761,7 +762,7 @@ export class WatchAgent extends DurableObject {
   }
 
   /** Run a full watch conversation turn: guardrails -> context -> bounded tool loop -> audit log. */
-  async handleTurn({ sigil, profile, question, requestedModel, traceId }) {
+  async handleTurn({ sigil, profile, question, requestedModel, watchScheduleRaw = "", traceId }) {
     const startedAt = Date.now();
     const turnId = crypto.randomUUID();
     const now = new Date(startedAt);
@@ -834,6 +835,8 @@ export class WatchAgent extends DurableObject {
 
         const tools = toolDefinitionsFor(profile);
         const toolLog = [];
+        const watchSchedule = parseWatchSchedule(watchScheduleRaw);
+        const watchCmds = [];
         let promptTokens = 0;
         let completionTokens = 0;
         let finalRaw = "";
@@ -914,6 +917,8 @@ export class WatchAgent extends DurableObject {
               profile,
               agent: this,
               realmMonitor,
+              watchSchedule,
+              watchCmds,
               turnId,
               traceId,
               withSpan,
@@ -961,11 +966,17 @@ export class WatchAgent extends DurableObject {
         turnSpan?.setAttribute("agent.flag_reason", shaped.flagReason);
         turnSpan?.setAttribute("agent.status", "ok");
 
+        const watchCmdsStr = watchCmds.join(";");
+        if (watchCmdsStr) {
+          turnSpan?.setAttribute("agent.watch_cmds", watchCmdsStr);
+        }
+
         return formatOpenAiCompletion({
           id: `chatcmpl-${turnId}`,
           model,
           text: answer,
           usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens },
+          watchCmds: watchCmdsStr,
         });
       },
     );
@@ -1678,6 +1689,7 @@ export default {
           profile,
           question,
           requestedModel: typeof body.model === "string" ? body.model : "",
+          watchScheduleRaw: req.headers.get("X-Watch-Schedule") ?? "",
           traceId,
         });
         return json(completion, 200, extra);

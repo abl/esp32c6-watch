@@ -138,6 +138,7 @@ pub static REGISTRY: &[AppDescriptor] = &[
     #[cfg(feature = "story")]
     AppDescriptor { state: AppState::Story,      name: "Story",       icon_id: 16, accent: 0xa78bfa, section: Audio,  kind: Overlay,     flags: AppFlags::WIFI },    // idx 16
     AppDescriptor { state: AppState::Message,    name: "Message",     icon_id: 17, accent: 0x35e0b0, section: Audio,  kind: Overlay,     flags: AppFlags::WIFI },    // idx 16, or 17 with `story`
+    AppDescriptor { state: AppState::Timers,     name: "Timers",      icon_id: 18, accent: 0xffb454, section: System, kind: Overlay,     flags: AppFlags::NONE },    // idx 17, or 18 with `story`
 ];
 
 impl AppDescriptor {

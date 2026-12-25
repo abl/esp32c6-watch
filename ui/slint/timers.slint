@@ -1,0 +1,494 @@
+import { Theme, AlarmRow } from "theme.slint";
+import { OverlaySwallow, BackChevron, PressTile, Stepper, PillButton, Seg, IconButton } from "controls.slint";
+
+// ============================================================================
+// Timers & Alarms overlay — Waveshare C6 (410x502 portrait).
+//
+// Two tabs:
+//   tab 0 (TIMER): active countdowns (up to 4 slots) + preset/custom timer setup
+//   tab 1 (ALARMS): paginated alarm list (up to 6) + full time/weekday editor
+//
+// Also exports `AlertOverlay` — full-screen ringing screen stacked above all
+// overlays/modals (below AOD) when a timer finishes or an alarm fires.
+//
+// Follows all watch UI house rules:
+//   - OverlaySwallow directly after Theme.bg backdrop (#54)
+//   - Existing font sizes only (12/13/14/15/16/18/20/22/26/30/40/50)
+//   - Hard 1-frame press feedback (no press animations), >=44px touch targets
+//   - No Flickable (paginated list), alignment centering (no self.height reads)
+// ============================================================================
+
+export component TimersOverlay {
+    in-out property <int> tab: 0;       // 0 timer · 1 alarms
+    in-out property <int> view: 0;      // 0 main/list · 1 add-timer · 2 edit-alarm
+
+    // --- Timer state (pushed by Rust) ---
+    in property <bool> has-active: false;
+    in property <int> active-id: 0;     // 1..4
+    in property <int> timer-count: 0;   // 0..4
+    in property <int> slots-mask: 0;    // bit (id-1) set when active
+    in property <string> timer-display: "10:00";
+    in property <string> timer-label: "";
+    in property <float> timer-progress: 0.0;
+    in property <bool> timer-paused: false;
+    in property <int> custom-mins: 10;
+
+    // --- Alarm list state ---
+    in property <[AlarmRow]> alarm-rows: [];
+    in property <int> alarm-count: 0;
+    in-out property <int> alarm-page: 0;
+
+    // --- Alarm editor state ---
+    in property <int> edit-idx: -1;     // -1 new · 0..5 existing
+    in property <int> edit-days: 62;    // 0x3E weekdays
+    in property <int> edit-step: 5;     // 5 or 1 minute step
+    in property <string> edit-time-text: "8:30 AM";
+    in property <string> edit-days-text: "Weekdays";
+
+    // --- Callbacks ---
+    callback start-preset(int);         // duration_secs
+    callback custom-step(int);          // delta minutes
+    callback custom-start();
+    callback select-timer(int);         // 1-based slot id
+    callback toggle-pause();
+    callback add-min();
+    callback cancel-timer();
+    callback open-add-timer();
+    callback alarm-toggle(int);         // 0-based idx
+    callback alarm-open-edit(int);      // -1 new · 0..5 existing
+    callback edit-hour-step(int);       // -1 / +1
+    callback edit-min-step(int);        // -1 / +1 (scaled by step in Rust)
+    callback edit-step-toggle();
+    callback edit-day-toggle(int);      // 0=Sun..6=Sat
+    callback edit-preset(int);          // 0=Once · 1=Weekdays · 2=Daily
+    callback edit-save();
+    callback edit-delete();
+    callback back();
+
+    // Arithmetic bit test (Slint has no bitwise `&`).
+    pure function bit-set(mask: int, div: int) -> bool {
+        mod(floor(mask / div), 2) == 1
+    }
+
+    property <bool> show-timer-active: root.tab == 0 && root.view == 0 && root.has-active;
+    property <bool> show-timer-picker: root.tab == 0 && (root.view == 1 || !root.has-active);
+    property <bool> show-alarm-list: root.tab == 1 && root.view == 0;
+    property <bool> show-alarm-editor: root.tab == 1 && root.view == 2;
+    property <int> alarm-pages: max(1, ceil(root.alarm-count / 3));
+
+    Rectangle { width: 100%; height: 100%; background: Theme.bg; }
+    OverlaySwallow {}
+
+    BackChevron { clicked => { root.back(); } }
+
+    // Top tab switcher (TIMER / ALARMS) — hidden while inside sub-views so the
+    // header stays calm and unambiguous.
+    Rectangle {
+        visible: root.view == 0;
+        x: 96px; y: 20px; width: 220px; height: 44px;
+        Seg {
+            x: 0px; y: 0px; width: 106px; height: 44px;
+            label: "TIMER";
+            active: root.tab == 0;
+            tapped => { root.tab = 0; }
+        }
+        Seg {
+            x: 114px; y: 0px; width: 106px; height: 44px;
+            label: "ALARMS";
+            active: root.tab == 1;
+            tapped => { root.tab = 1; }
+        }
+    }
+
+    // Sub-view title when adding a timer or editing an alarm.
+    Text {
+        visible: root.view != 0;
+        x: 92px; y: 24px; width: parent.width - 184px; height: 36px;
+        horizontal-alignment: center; vertical-alignment: center;
+        text: root.view == 1 ? "NEW TIMER" : (root.edit-idx < 0 ? "NEW ALARM" : "EDIT ALARM");
+        color: Theme.soft; font-size: 20px; font-weight: 600; letter-spacing: 3px;
+    }
+
+    // =========================================================================
+    // VIEW A: ACTIVE TIMER COUNTDOWN
+    // =========================================================================
+    Rectangle {
+        visible: root.show-timer-active;
+        x: 0px; y: 80px; width: parent.width; height: parent.height - 80px;
+
+        // Slot selector strip (shown when >1 timer exists, or to add another).
+        Rectangle {
+            x: 24px; y: 6px; width: parent.width - 48px; height: 44px;
+            for slot in 4: Seg {
+                visible: root.bit-set(root.slots-mask, slot == 0 ? 1 : (slot == 1 ? 2 : (slot == 2 ? 4 : 8)));
+                x: slot * 66px; y: 0px; width: 58px; height: 44px;
+                label: "T\{slot + 1}";
+                active: root.active-id == (slot + 1);
+                tapped => { root.select-timer(slot + 1); }
+            }
+            PressTile {
+                visible: root.timer-count < 4;
+                x: parent.width - 86px; y: 0px; width: 86px; height: 44px;
+                border-radius: 12px;
+                clicked => { root.open-add-timer(); }
+                Text {
+                    x: 0; y: 0; width: parent.width; height: parent.height;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    text: "+ NEW"; color: Theme.accent; font-size: 14px; font-weight: 600;
+                }
+            }
+        }
+
+        // Optional label / state eyebrow
+        Text {
+            x: 24px; y: 68px; width: parent.width - 48px; height: 28px;
+            horizontal-alignment: center; vertical-alignment: center;
+            overflow: elide;
+            text: root.timer-paused
+                ? (root.timer-label == "" ? "PAUSED" : "\{root.timer-label} \u{00b7} PAUSED")
+                : (root.timer-label == "" ? "COUNTDOWN" : root.timer-label);
+            color: root.timer-paused ? Theme.warm : Theme.soft;
+            font-size: 16px; font-weight: 600; letter-spacing: 2px;
+        }
+
+        // Hero countdown readout (50px existing glyph set)
+        Text {
+            x: 16px; y: 110px; width: parent.width - 32px; height: 84px;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: root.timer-display;
+            color: root.timer-paused ? Theme.warm : Theme.ink;
+            font-size: 50px; font-weight: 700;
+        }
+
+        // Progress bar
+        bar := Rectangle {
+            x: 40px; y: 208px; width: parent.width - 80px; height: 12px;
+            border-radius: 6px; background: Theme.track;
+            Rectangle {
+                x: 0; y: 0;
+                width: max(12px, bar.width * clamp(root.timer-progress, 0.0, 1.0));
+                height: parent.height;
+                border-radius: 6px;
+                background: root.timer-paused ? Theme.warm : Theme.accent;
+            }
+        }
+
+        // Primary controls: PAUSE/RESUME + +1 MIN
+        PillButton {
+            x: 28px; y: 256px; width: 204px; height: 56px;
+            text: root.timer-paused ? "RESUME" : "PAUSE";
+            text-size: 18px;
+            clicked => { root.toggle-pause(); }
+        }
+        PillButton {
+            x: 244px; y: 256px; width: 138px; height: 56px;
+            text: "+1 MIN";
+            text-size: 16px;
+            clicked => { root.add-min(); }
+        }
+
+        // Cancel button
+        PillButton {
+            x: 95px; y: 332px; width: 220px; height: 52px;
+            danger: true;
+            text: "CANCEL TIMER";
+            text-size: 16px;
+            clicked => { root.cancel-timer(); }
+        }
+    }
+
+    // =========================================================================
+    // VIEW B: NEW TIMER (QUICK PRESETS + CUSTOM MINUTES STEPPER)
+    // =========================================================================
+    Rectangle {
+        visible: root.show-timer-picker;
+        x: 0px; y: 80px; width: parent.width; height: parent.height - 80px;
+
+        Text {
+            x: 24px; y: 6px; width: parent.width - 48px; height: 22px;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: "QUICK START"; color: Theme.faint; font-size: 13px; letter-spacing: 2px;
+        }
+
+        // 3x2 quick preset grid: 1m, 3m, 5m / 10m, 15m, 30m
+        PressTile {
+            x: 22px; y: 36px; width: 114px; height: 74px;
+            clicked => { root.start-preset(60); }
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "1m"; color: Theme.ink; font-size: 26px; font-weight: 700; }
+        }
+        PressTile {
+            x: 148px; y: 36px; width: 114px; height: 74px;
+            clicked => { root.start-preset(180); }
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "3m"; color: Theme.ink; font-size: 26px; font-weight: 700; }
+        }
+        PressTile {
+            x: 274px; y: 36px; width: 114px; height: 74px;
+            clicked => { root.start-preset(300); }
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "5m"; color: Theme.ink; font-size: 26px; font-weight: 700; }
+        }
+        PressTile {
+            x: 22px; y: 122px; width: 114px; height: 74px;
+            clicked => { root.start-preset(600); }
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "10m"; color: Theme.accent; font-size: 26px; font-weight: 700; }
+        }
+        PressTile {
+            x: 148px; y: 122px; width: 114px; height: 74px;
+            clicked => { root.start-preset(900); }
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "15m"; color: Theme.ink; font-size: 26px; font-weight: 700; }
+        }
+        PressTile {
+            x: 274px; y: 122px; width: 114px; height: 74px;
+            clicked => { root.start-preset(1800); }
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "30m"; color: Theme.ink; font-size: 26px; font-weight: 700; }
+        }
+
+        // Custom minutes stepper
+        Text {
+            x: 24px; y: 214px; width: parent.width - 48px; height: 22px;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: "CUSTOM MINUTES"; color: Theme.faint; font-size: 13px; letter-spacing: 2px;
+        }
+        Stepper {
+            x: 42px; y: 244px; width: 68px; height: 68px;
+            glyph: "\u{2212}"; glyph-size: 30px;
+            clicked => { root.custom-step(-1); }
+        }
+        Text {
+            x: 120px; y: 244px; width: 170px; height: 68px;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: "\{root.custom-mins} min";
+            color: Theme.ink; font-size: 30px; font-weight: 700;
+        }
+        Stepper {
+            x: 300px; y: 244px; width: 68px; height: 68px;
+            glyph: "+"; glyph-size: 30px;
+            clicked => { root.custom-step(1); }
+        }
+
+        PillButton {
+            x: 85px; y: 334px; width: 240px; height: 54px;
+            text: "START TIMER";
+            text-size: 18px;
+            clicked => { root.custom-start(); }
+        }
+    }
+
+    // =========================================================================
+    // VIEW C: ALARMS LIST (PAGINATED, 3 CARDS PER PAGE)
+    // =========================================================================
+    Rectangle {
+        visible: root.show-alarm-list;
+        x: 0px; y: 80px; width: parent.width; height: parent.height - 80px;
+
+        Text {
+            visible: root.alarm-count == 0;
+            x: 24px; y: 120px; width: parent.width - 48px; height: 32px;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: "No alarms set"; color: Theme.dim; font-size: 20px;
+        }
+        Text {
+            visible: root.alarm-count == 0;
+            x: 24px; y: 158px; width: parent.width - 48px; height: 26px;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: "Tap below or ask your watch"; color: Theme.faint; font-size: 14px;
+        }
+
+        for slot in 3: Rectangle {
+            property <int> ri: root.alarm-page * 3 + slot;
+            visible: ri < root.alarm-rows.length;
+            x: 22px;
+            y: 12px + slot * 102px;
+            width: parent.width - 44px;
+            height: 90px;
+
+            PressTile {
+                x: 0px; y: 0px;
+                width: parent.width - 84px; height: parent.height;
+                clicked => { root.alarm-open-edit(root.alarm-rows[ri].idx); }
+                Text {
+                    x: 16px; y: 12px; width: parent.width - 28px; height: 36px;
+                    vertical-alignment: center;
+                    text: root.alarm-rows[ri].time-text;
+                    color: root.alarm-rows[ri].enabled ? Theme.ink : Theme.dim;
+                    font-size: 26px; font-weight: 700;
+                }
+                Text {
+                    x: 16px; y: 52px; width: parent.width - 28px; height: 24px;
+                    vertical-alignment: center; overflow: elide;
+                    text: root.alarm-rows[ri].meta-text;
+                    color: root.alarm-rows[ri].enabled ? Theme.soft : Theme.faint;
+                    font-size: 14px;
+                }
+            }
+
+            // Dedicated ON/OFF toggle button (>=44px wide & tall)
+            Seg {
+                x: parent.width - 74px; y: 15px; width: 74px; height: 60px;
+                label: root.alarm-rows[ri].enabled ? "ON" : "OFF";
+                active: root.alarm-rows[ri].enabled;
+                tapped => { root.alarm-toggle(root.alarm-rows[ri].idx); }
+            }
+        }
+
+        // Bottom controls: pagination (when >3 alarms) + NEW ALARM CTA
+        IconButton {
+            visible: root.alarm-pages > 1;
+            x: 22px; y: 334px; width: 56px; height: 54px;
+            clicked => { root.alarm-page = mod(root.alarm-page + root.alarm-pages - 1, root.alarm-pages); }
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "\u{2039}"; color: Theme.soft; font-size: 30px; }
+        }
+        PillButton {
+            x: 88px; y: 334px; width: 234px; height: 54px;
+            enabled: root.alarm-count < 6;
+            text: root.alarm-count < 6 ? "+ NEW ALARM" : "ALARMS FULL";
+            text-size: 16px;
+            clicked => { root.alarm-open-edit(-1); }
+        }
+        IconButton {
+            visible: root.alarm-pages > 1;
+            x: 332px; y: 334px; width: 56px; height: 54px;
+            clicked => { root.alarm-page = mod(root.alarm-page + 1, root.alarm-pages); }
+            Text { x: 0; y: 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "\u{203a}"; color: Theme.soft; font-size: 30px; }
+        }
+    }
+
+    // =========================================================================
+    // VIEW D: ALARM EDITOR (TIME STEPPERS + WEEKDAY PICKER + SAVE/DELETE)
+    // =========================================================================
+    Rectangle {
+        visible: root.show-alarm-editor;
+        x: 0px; y: 74px; width: parent.width; height: parent.height - 74px;
+
+        // Time preview hero
+        Text {
+            x: 24px; y: 4px; width: parent.width - 48px; height: 56px;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: root.edit-time-text;
+            color: Theme.ink; font-size: 40px; font-weight: 700;
+        }
+
+        // Hour & Minute steppers
+        Text { x: 24px; y: 66px; width: 170px; height: 20px; horizontal-alignment: center; vertical-alignment: center; text: "HOUR"; color: Theme.faint; font-size: 12px; letter-spacing: 2px; }
+        Text { x: 216px; y: 66px; width: 170px; height: 20px; horizontal-alignment: center; vertical-alignment: center; text: "MIN (\u{00b1}\{root.edit-step}m)"; color: Theme.faint; font-size: 12px; letter-spacing: 2px; }
+
+        Stepper { x: 32px;  y: 90px; width: 64px; height: 64px; glyph: "\u{2212}"; glyph-size: 30px; clicked => { root.edit-hour-step(-1); } }
+        Stepper { x: 112px; y: 90px; width: 64px; height: 64px; glyph: "+";        glyph-size: 30px; clicked => { root.edit-hour-step(1); } }
+
+        Stepper { x: 234px; y: 90px; width: 64px; height: 64px; glyph: "\u{2212}"; glyph-size: 30px; clicked => { root.edit-min-step(-1); } }
+        Stepper { x: 314px; y: 90px; width: 64px; height: 64px; glyph: "+";        glyph-size: 30px; clicked => { root.edit-min-step(1); } }
+
+        // Step granularity toggle (5m / 1m)
+        Seg {
+            x: 182px; y: 100px; width: 46px; height: 44px;
+            label: "\{root.edit-step}m";
+            active: root.edit-step == 1;
+            tapped => { root.edit-step-toggle(); }
+        }
+
+        // Days summary + quick presets
+        Text {
+            x: 24px; y: 168px; width: parent.width - 48px; height: 24px;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: root.edit-days-text; color: Theme.accent; font-size: 15px; font-weight: 600;
+        }
+        Seg { x: 22px;  y: 198px; width: 114px; height: 44px; label: "ONCE";     active: root.edit-days == 0;   tapped => { root.edit-preset(0); } }
+        Seg { x: 148px; y: 198px; width: 114px; height: 44px; label: "WEEKDAYS"; active: root.edit-days == 62;  tapped => { root.edit-preset(1); } }
+        Seg { x: 274px; y: 198px; width: 114px; height: 44px; label: "DAILY";    active: root.edit-days == 127; tapped => { root.edit-preset(2); } }
+
+        // 7 individual weekday toggles: S M T W T F S (each 48x48 >= 44px)
+        Seg { x: 22px;  y: 254px; width: 48px; height: 48px; label: "S"; active: root.bit-set(root.edit-days, 1);  tapped => { root.edit-day-toggle(0); } }
+        Seg { x: 75px;  y: 254px; width: 48px; height: 48px; label: "M"; active: root.bit-set(root.edit-days, 2);  tapped => { root.edit-day-toggle(1); } }
+        Seg { x: 128px; y: 254px; width: 48px; height: 48px; label: "T"; active: root.bit-set(root.edit-days, 4);  tapped => { root.edit-day-toggle(2); } }
+        Seg { x: 181px; y: 254px; width: 48px; height: 48px; label: "W"; active: root.bit-set(root.edit-days, 8);  tapped => { root.edit-day-toggle(3); } }
+        Seg { x: 234px; y: 254px; width: 48px; height: 48px; label: "T"; active: root.bit-set(root.edit-days, 16); tapped => { root.edit-day-toggle(4); } }
+        Seg { x: 287px; y: 254px; width: 48px; height: 48px; label: "F"; active: root.bit-set(root.edit-days, 32); tapped => { root.edit-day-toggle(5); } }
+        Seg { x: 340px; y: 254px; width: 48px; height: 48px; label: "S"; active: root.bit-set(root.edit-days, 64); tapped => { root.edit-day-toggle(6); } }
+
+        // Save + optional Delete
+        PillButton {
+            x: root.edit-idx >= 0 ? 22px : 85px;
+            y: 334px;
+            width: root.edit-idx >= 0 ? 220px : 240px;
+            height: 54px;
+            text: "SAVE ALARM";
+            text-size: 16px;
+            clicked => { root.edit-save(); }
+        }
+        PillButton {
+            visible: root.edit-idx >= 0;
+            x: 254px; y: 334px; width: 134px; height: 54px;
+            danger: true;
+            text: "DELETE";
+            text-size: 16px;
+            clicked => { root.edit-delete(); }
+        }
+    }
+}
+
+// ============================================================================
+// Full-screen ringing alert overlay (stacks over everything except AOD).
+// Rust toggles `lit` periodically for a stepped visual pulse (zero continuous
+// animation cost so the repeating chime never starves the audio DMA ring).
+// ============================================================================
+export component AlertOverlay {
+    in property <bool> is-alarm: false;
+    in property <string> title: "TIMER DONE";
+    in property <string> subtitle: "";
+    in property <bool> lit: false;
+    callback dismiss();
+    callback snooze();
+
+    property <length> cx: root.width / 2;
+    property <length> cy: 150px;
+
+    Rectangle { width: 100%; height: 100%; background: Theme.bg; }
+    OverlaySwallow {}
+
+    // Pulsing halo ring (hard 1-frame step on `lit`, zero tween cost).
+    Rectangle {
+        width: root.lit ? 184px : 148px;
+        height: self.width;
+        x: root.cx - self.width / 2;
+        y: root.cy - self.height / 2;
+        border-radius: self.width / 2;
+        border-width: 3px;
+        border-color: root.lit ? Theme.warm : Theme.accent;
+        background: root.lit ? Theme.accent-bg : Theme.panel;
+    }
+
+    // Drawn alarm bell / clock icon inside halo
+    Rectangle {
+        x: root.cx - 32px; y: root.cy - 32px; width: 64px; height: 64px;
+        border-radius: 32px; border-width: 4px;
+        border-color: root.lit ? Theme.warm : Theme.accent;
+        Rectangle { x: 29px; y: 12px; width: 6px; height: 22px; border-radius: 3px; background: Theme.ink; }
+        Rectangle { x: 29px; y: 29px; width: 18px; height: 6px; border-radius: 3px; background: Theme.ink; }
+    }
+
+    Text {
+        x: 20px; y: 256px; width: parent.width - 40px; height: 52px;
+        horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+        text: root.title;
+        color: Theme.ink; font-size: 40px; font-weight: 700;
+    }
+    Text {
+        x: 24px; y: 312px; width: parent.width - 48px; height: 30px;
+        horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+        text: root.subtitle;
+        color: Theme.soft; font-size: 18px; letter-spacing: 1px;
+    }
+
+    PillButton {
+        x: 40px; y: 368px; width: 158px; height: 58px;
+        text: root.is-alarm ? "SNOOZE 5m" : "+1 MIN";
+        text-size: 15px;
+        clicked => { root.snooze(); }
+    }
+    PillButton {
+        x: 212px; y: 368px; width: 158px; height: 58px;
+        danger: true;
+        text: "DISMISS";
+        text-size: 16px;
+        clicked => { root.dismiss(); }
+    }
+}

@@ -35,6 +35,15 @@ export struct WifiNet {
     secured: bool,     // any auth method (padlock glyph)
 }
 
+// One configured alarm row for TimersOverlay (ALARMS tab). Pre-formatted by
+// Rust from timer-alarm::AlarmSlot so Slint stays pure layout.
+export struct AlarmRow {
+    time-text: string, // e.g. "8:30 AM"
+    meta-text: string, // e.g. "Weekdays · Wake up"
+    enabled: bool,
+    idx: int,          // 0-based slot index in Engine
+}
+
 // One complete color scheme: 21 tokens. Field order mirrors the token roles —
 // background → text tiers → brand → surfaces → state → one-off fills → pressed
 // feedback. Exported so the Theme-picker overlay can render each scheme's OWN

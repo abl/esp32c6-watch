@@ -137,4 +137,9 @@ pub enum AppState {
     /// to <sigil>") and blooms a full-screen greeting pulse + two-tone chime.
     /// Mesh-dependent (no WiFi); rides the always-on ESP-NOW radio like WLED.
     Ping,
+    /// Timers & Alarms — a Slint overlay (TimersOverlay): countdown timers
+    /// (up to 4 concurrent) and repeating/one-shot alarms (up to 6, flash-
+    /// persisted in the config partition). Also controllable via the Ask voice
+    /// assistant tools (`manage_timer`, `manage_alarm`).
+    Timers,
 }
