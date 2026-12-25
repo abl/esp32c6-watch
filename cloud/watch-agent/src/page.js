@@ -116,8 +116,8 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
         <div class="row">
           <label>Timezone <input id="pf-tz" value="${esc(DEFAULT_TIMEZONE)}"></label>
           <label>Home location <input id="pf-loc" value="${esc(DEFAULT_LOCATION)}"></label>
-          <label>Lat <input id="pf-lat" type="number" step="0.0001" value="${DEFAULT_LAT}"></label>
-          <label>Lon <input id="pf-lon" type="number" step="0.0001" value="${DEFAULT_LON}"></label>
+          <label>Lat <input id="pf-lat" type="number" step="0.0001" placeholder="auto" value="${DEFAULT_LAT}"></label>
+          <label>Lon <input id="pf-lon" type="number" step="0.0001" placeholder="auto" value="${DEFAULT_LON}"></label>
         </div>
         <div class="row">
           <label>Quiet start (HH:MM) <input id="pf-qstart" placeholder="20:30"></label>
@@ -375,8 +375,9 @@ function fillProfileForm(p) {
   $("pf-mempolicy").value = p?.memoryPolicy || "review";
   $("pf-tz").value = p?.timezone || CFG.defaultTimezone;
   $("pf-loc").value = p?.defaultLocation || CFG.defaultLocation;
-  $("pf-lat").value = p?.defaultLat ?? CFG.defaultLat;
-  $("pf-lon").value = p?.defaultLon ?? CFG.defaultLon;
+  const hasCoords = p && typeof p.defaultLat === "number" && typeof p.defaultLon === "number" && !(p.defaultLat === 0 && p.defaultLon === 0);
+  $("pf-lat").value = p ? (hasCoords ? p.defaultLat : "") : CFG.defaultLat;
+  $("pf-lon").value = p ? (hasCoords ? p.defaultLon : "") : CFG.defaultLon;
   $("pf-qstart").value = p?.quietStart || "";
   $("pf-qend").value = p?.quietEnd || "";
   $("pf-limit").value = p?.dailyLimit ?? 0;
@@ -437,6 +438,8 @@ $("profile-form").onsubmit = async (ev) => {
   ev.preventDefault();
   const id = $("pf-id").value;
   const allowedTools = [...document.querySelectorAll(".pf-tool:checked")].map((c) => c.value);
+  const rawLat = $("pf-lat").value.trim();
+  const rawLon = $("pf-lon").value.trim();
   const body = {
     nickname: $("pf-nickname").value,
     role: $("pf-role").value,
@@ -444,8 +447,8 @@ $("profile-form").onsubmit = async (ev) => {
     memoryPolicy: $("pf-mempolicy").value,
     timezone: $("pf-tz").value,
     defaultLocation: $("pf-loc").value,
-    defaultLat: Number($("pf-lat").value),
-    defaultLon: Number($("pf-lon").value),
+    defaultLat: rawLat === "" ? null : Number(rawLat),
+    defaultLon: rawLon === "" ? null : Number(rawLon),
     quietStart: $("pf-qstart").value,
     quietEnd: $("pf-qend").value,
     dailyLimit: Number($("pf-limit").value),

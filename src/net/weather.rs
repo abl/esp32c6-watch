@@ -20,9 +20,9 @@ use embassy_net::{dns::DnsQueryType, tcp::TcpSocket, IpAddress, Ipv4Address, Sta
 use embassy_time::{with_timeout, Duration};
 use esp_println::println;
 
-/// Seattle-ish, current temp + WMO weather code, Fahrenheit.
+/// Maynard, MA, current temp + WMO weather code, Fahrenheit.
 const HOST: &str = "api.open-meteo.com";
-const PATH: &str = "/v1/forecast?latitude=47.6&longitude=-122.3\
+const PATH: &str = "/v1/forecast?latitude=42.4337&longitude=-71.4547\
     &current=temperature_2m,weather_code&temperature_unit=fahrenheit";
 
 /// Fallback if DNS is unavailable (api.open-meteo.com as of 2026-07).

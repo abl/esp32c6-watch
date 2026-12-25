@@ -9,13 +9,14 @@ import {
   extractFlagAndShapeReply,
   extractQuestion,
   formatOpenAiCompletion,
+  hasValidCoords,
   isQuietHours,
   localParts,
   normalizeSigil,
   validateMemoryInput,
   validateProfile,
 } from "./core.js";
-import { executeTool, toolDefinitionsFor } from "./tools.js";
+import { executeTool, geocodeLocation, resolveProfileCoords, toolDefinitionsFor } from "./tools.js";
 import {
   DEFAULT_CLIENT_VERSION,
   diffPresence,
@@ -170,7 +171,7 @@ export class WatchRegistry extends DurableObject {
   }
 
   /** Record watch heartbeat and resolve its assigned profile (or null if unassigned). */
-  resolveWatch(sigil) {
+  async resolveWatch(sigil) {
     const now = Date.now();
     this.ctx.storage.sql.exec(
       `INSERT INTO watches (sigil, profile_id, notes, first_seen_at, last_seen_at)
@@ -182,13 +183,34 @@ export class WatchRegistry extends DurableObject {
     );
     const w = this.ctx.storage.sql.exec("SELECT profile_id FROM watches WHERE sigil = ?", sigil).one();
     if (!w.profile_id) return { sigil, profile: null };
-    return { sigil, profile: this.getProfile(w.profile_id) };
+    let profile = this.getProfile(w.profile_id);
+    if (profile && !hasValidCoords(profile.defaultLat, profile.defaultLon) && profile.defaultLocation) {
+      try {
+        const geo = await geocodeLocation(profile.defaultLocation);
+        if (geo) {
+          const lat = Math.round(geo.lat * 10000) / 10000;
+          const lon = Math.round(geo.lon * 10000) / 10000;
+          this.ctx.storage.sql.exec(
+            "UPDATE profiles SET default_lat = ?, default_lon = ?, updated_at = ? WHERE id = ?",
+            lat,
+            lon,
+            Date.now(),
+            profile.id,
+          );
+          profile = this.getProfile(profile.id);
+        }
+      } catch {
+        // Leave repair to runWeather fallback if geocoding transiently fails.
+      }
+    }
+    return { sigil, profile };
   }
 
-  upsertProfile(input, id = null) {
+  async upsertProfile(input, id = null) {
     const existing = id ? this.getProfile(id) : null;
     if (id && !existing) throw new BadInput("Profile not found");
-    const p = validateProfile(input, existing);
+    const resolved = await resolveProfileCoords(input, existing);
+    const p = validateProfile(resolved, existing);
     const now = Date.now();
     if (existing) {
       this.ctx.storage.sql.exec(

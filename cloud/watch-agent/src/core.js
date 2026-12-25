@@ -21,6 +21,21 @@ export const DEFAULT_MODEL = "cerebras/gpt-oss-120b";
 
 export class BadInput extends Error {}
 
+/** True when (lat, lon) are finite WGS-84 coordinates and not the unset (0, 0) Null Island sentinel. */
+export function hasValidCoords(lat, lon) {
+  return (
+    typeof lat === "number" &&
+    typeof lon === "number" &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180 &&
+    !(lat === 0 && lon === 0)
+  );
+}
+
 /** Constant-time SHA-256 bearer token check. Unset secret always returns false. */
 export async function deviceOk(header, wantHex) {
   const m = /^Bearer ([\x21-\x7e]{16,256})$/.exec(header ?? "");
@@ -93,6 +108,14 @@ function checkHhMm(val, field) {
   return val.trim();
 }
 
+function parseOptionalCoord(val, field) {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val === "string" && val.trim() === "") return undefined;
+  const n = Number(val);
+  if (!Number.isFinite(n)) throw new BadInput(`${field} must be a valid number`);
+  return n;
+}
+
 /** Validate profile create/update input and return a normalized object. */
 export function validateProfile(input, existing = null) {
   if (!input || typeof input !== "object") throw new BadInput("Profile object required");
@@ -116,10 +139,30 @@ export function validateProfile(input, existing = null) {
   const timezone = checkTimezone(input.timezone ?? existing?.timezone ?? DEFAULT_TIMEZONE);
   const defaultLocation = checkCleanText(input.defaultLocation ?? existing?.defaultLocation ?? DEFAULT_LOCATION, "defaultLocation", { min: 1, max: 64 });
 
-  const latNum = Number(input.defaultLat ?? existing?.defaultLat ?? DEFAULT_LAT);
-  const lonNum = Number(input.defaultLon ?? existing?.defaultLon ?? DEFAULT_LON);
+  const inputLat = parseOptionalCoord(input.defaultLat, "defaultLat");
+  const inputLon = parseOptionalCoord(input.defaultLon, "defaultLon");
+  if ((inputLat === undefined) !== (inputLon === undefined)) {
+    throw new BadInput("Provide both defaultLat and defaultLon, or leave both blank");
+  }
+
+  let latNum;
+  let lonNum;
+  if (inputLat !== undefined) {
+    latNum = inputLat;
+    lonNum = inputLon;
+  } else if (existing && hasValidCoords(existing.defaultLat, existing.defaultLon)) {
+    latNum = existing.defaultLat;
+    lonNum = existing.defaultLon;
+  } else {
+    latNum = DEFAULT_LAT;
+    lonNum = DEFAULT_LON;
+  }
+
   if (!Number.isFinite(latNum) || latNum < -90 || latNum > 90) throw new BadInput("defaultLat must be between -90 and 90");
   if (!Number.isFinite(lonNum) || lonNum < -180 || lonNum > 180) throw new BadInput("defaultLon must be between -180 and 180");
+  if (latNum === 0 && lonNum === 0) {
+    throw new BadInput("Coordinates (0, 0) are invalid; leave Lat and Lon blank to auto-locate from Home location");
+  }
 
   const quietStart = checkHhMm(input.quietStart ?? existing?.quietStart ?? "", "quietStart");
   const quietEnd = checkHhMm(input.quietEnd ?? existing?.quietEnd ?? "", "quietEnd");

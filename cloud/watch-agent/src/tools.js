@@ -1,6 +1,15 @@
 // Day-1 tools for WatchAgent: get_time, get_weather (Open-Meteo), calculate, remember, forget.
 
-import { BadInput, DEFAULT_TIMEZONE, effectiveTools, evaluateExpression } from "./core.js";
+import {
+  BadInput,
+  DEFAULT_LAT,
+  DEFAULT_LOCATION,
+  DEFAULT_LON,
+  DEFAULT_TIMEZONE,
+  effectiveTools,
+  evaluateExpression,
+  hasValidCoords,
+} from "./core.js";
 
 const WMO_DESC = {
   0: "clear sky",
@@ -116,6 +125,10 @@ export function toolDefinitionsFor(profile) {
   return effectiveTools(profile).map((name) => TOOL_SPECS[name]).filter(Boolean);
 }
 
+function getDefaultCache() {
+  return typeof caches !== "undefined" ? caches.default : null;
+}
+
 async function fetchJsonWithTimeout(url, timeoutMs = 4500) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
@@ -128,41 +141,203 @@ async function fetchJsonWithTimeout(url, timeoutMs = 4500) {
   }
 }
 
-async function geocodeLocation(query) {
-  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=1&language=en&format=json`;
-  const data = await fetchJsonWithTimeout(url, 3500);
-  const hit = data?.results?.[0];
-  if (!hit) return null;
-  const label = [hit.name, hit.admin1, hit.country_code].filter(Boolean).join(", ");
-  return { lat: hit.latitude, lon: hit.longitude, label };
+/** Generate Open-Meteo geocoding query candidates for city, state, ZIP, or street address strings. */
+export function geocodeCandidates(rawQuery) {
+  const clean = String(rawQuery ?? "").trim().replace(/\s+/g, " ");
+  if (!clean) return [];
+
+  const out = [];
+  const add = (s) => {
+    const t = s.trim().replace(/^,\s*|,\s*$/g, "").replace(/\s+/g, " ");
+    if (t && !out.some((x) => x.toLowerCase() === t.toLowerCase())) out.push(t);
+  };
+
+  add(clean);
+
+  // Strip trailing US ZIP code after a state/city (e.g. "Maynard, MA 01754" -> "Maynard, MA").
+  const zipMatch = /^(.+?,?\s+[A-Za-z]{2})\s+(\d{5})(?:-\d{4})?$/.exec(clean);
+  const noZip = zipMatch ? zipMatch[1] : clean;
+  if (zipMatch) add(noZip);
+
+  // Open-Meteo indexes towns/cities/postcodes, not street addresses ("48 Summer St, Maynard, MA").
+  const parts = noZip.split(",").map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 3) {
+    for (let i = 1; i <= parts.length - 2; i++) {
+      add(parts.slice(i).join(", "));
+    }
+  }
+
+  // Open-Meteo expects a comma before a 2-letter US/region code ("Maynard MA" -> "Maynard, MA").
+  for (const cand of [...out]) {
+    if (!cand.includes(",")) {
+      const m = /^(.+?)\s+([A-Za-z]{2})$/.exec(cand);
+      if (m) add(`${m[1]}, ${m[2]}`);
+    }
+  }
+
+  if (zipMatch) add(zipMatch[2]);
+
+  return out;
 }
 
-async function runWeather(args, profile) {
-  let lat = profile.defaultLat;
-  let lon = profile.defaultLon;
-  let label = profile.defaultLocation;
+/** True when a requested weather location refers to the profile's home location. */
+export function matchesHomeLocation(requested, defaultLocation) {
+  const norm = (s) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  const req = norm(requested);
+  const home = norm(defaultLocation);
+  if (!req || !home) return false;
+  if (req === home) return true;
+
+  const homeParts = home.split(",").map((s) => s.trim()).filter(Boolean);
+  const hasStreetPrefix = homeParts.length >= 3 && /^\d+\s/.test(homeParts[0]);
+  if (hasStreetPrefix && req === homeParts.slice(1).join(", ")) return true;
+
+  if (!req.includes(",")) {
+    const city = hasStreetPrefix ? homeParts[1] : homeParts[0];
+    if (city && req === city) return true;
+  }
+
+  return false;
+}
+
+export async function geocodeLocation(query, { fetchJson = fetchJsonWithTimeout, cache = getDefaultCache() } = {}) {
+  const candidates = geocodeCandidates(query);
+  for (const cand of candidates) {
+    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cand)}&count=1&language=en&format=json`;
+    let data = null;
+    const cacheReq = cache ? new Request(url, { method: "GET" }) : null;
+    if (cache && cacheReq) {
+      const cached = await cache.match(cacheReq);
+      if (cached) data = await cached.json();
+    }
+    if (!data) {
+      data = await fetchJson(url, 3500);
+      if (cache && cacheReq && data?.results?.length) {
+        await cache.put(
+          cacheReq,
+          new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=86400" } }),
+        );
+      }
+    }
+    const hit = data?.results?.[0];
+    const lat = Number(hit?.latitude);
+    const lon = Number(hit?.longitude);
+    if (hit && hasValidCoords(lat, lon)) {
+      const label = [hit.name, hit.admin1, hit.country_code].filter(Boolean).join(", ");
+      return { lat, lon, label };
+    }
+  }
+  return null;
+}
+
+function isBlankCoord(val) {
+  return val === undefined || val === null || (typeof val === "string" && val.trim() === "");
+}
+
+function roundCoord(n) {
+  return Math.round(n * 10000) / 10000;
+}
+
+/**
+ * Resolve missing, Null Island (0, 0), or stale coordinates on profile create/update
+ * by geocoding `defaultLocation` when appropriate.
+ */
+export async function resolveProfileCoords(input, existing = null, { geocode = geocodeLocation } = {}) {
+  if (!input || typeof input !== "object") return input;
+
+  const latBlank = isBlankCoord(input.defaultLat);
+  const lonBlank = isBlankCoord(input.defaultLon);
+  if (latBlank !== lonBlank) return input;
+
+  const nextLocation =
+    typeof input.defaultLocation === "string" && input.defaultLocation.trim()
+      ? input.defaultLocation.trim()
+      : existing?.defaultLocation ?? DEFAULT_LOCATION;
+
+  const rawLat = latBlank ? undefined : Number(input.defaultLat);
+  const rawLon = lonBlank ? undefined : Number(input.defaultLon);
+  const isZeroPair = rawLat === 0 && rawLon === 0;
+
+  const locMatchesDefault = nextLocation.toLowerCase() === DEFAULT_LOCATION.toLowerCase();
+  const locChangedFromExisting = Boolean(existing) && nextLocation.toLowerCase() !== existing.defaultLocation.toLowerCase();
+  const locChangedFromDefault = !existing && !locMatchesDefault;
+
+  const existingInvalid = Boolean(existing) && !hasValidCoords(existing.defaultLat, existing.defaultLon);
+  const coordsUnchangedFromExisting =
+    Boolean(existing) &&
+    !latBlank &&
+    Number.isFinite(rawLat) &&
+    Number.isFinite(rawLon) &&
+    roundCoord(rawLat) === existing.defaultLat &&
+    roundCoord(rawLon) === existing.defaultLon;
+  const coordsUnchangedFromDefault =
+    !existing &&
+    !latBlank &&
+    Number.isFinite(rawLat) &&
+    Number.isFinite(rawLon) &&
+    roundCoord(rawLat) === DEFAULT_LAT &&
+    roundCoord(rawLon) === DEFAULT_LON;
+
+  const shouldResolve =
+    isZeroPair ||
+    (latBlank && lonBlank && (!existing || locChangedFromExisting || existingInvalid)) ||
+    (locChangedFromExisting && coordsUnchangedFromExisting) ||
+    (locChangedFromDefault && coordsUnchangedFromDefault);
+
+  if (!shouldResolve) return input;
+
+  if (locMatchesDefault) {
+    return { ...input, defaultLat: DEFAULT_LAT, defaultLon: DEFAULT_LON };
+  }
+
+  const geo = await geocode(nextLocation);
+  if (!geo) {
+    throw new BadInput(`Could not find coordinates for '${nextLocation}'. Enter Lat/Lon manually or use 'City, State'.`);
+  }
+  return { ...input, defaultLat: geo.lat, defaultLon: geo.lon };
+}
+
+export async function runWeather(args, profile, { fetchJson = fetchJsonWithTimeout, cache = getDefaultCache(), span = null } = {}) {
+  let lat = Number(profile.defaultLat);
+  let lon = Number(profile.defaultLon);
+  let label = profile.defaultLocation || DEFAULT_LOCATION;
+  let source = "profile";
 
   const requested = typeof args?.location === "string" ? args.location.trim() : "";
-  if (requested && requested.toLowerCase() !== label.toLowerCase()) {
-    const geo = await geocodeLocation(requested);
+  const wantsHome = !requested || matchesHomeLocation(requested, label);
+
+  if (!wantsHome) {
+    const geo = await geocodeLocation(requested, { fetchJson, cache });
     if (!geo) return { ok: false, error: `Could not find location '${requested}'.` };
     lat = geo.lat;
     lon = geo.lon;
     label = geo.label;
+    source = "geocoded_request";
+  } else if (!hasValidCoords(lat, lon)) {
+    const query = requested || label;
+    const geo = await geocodeLocation(query, { fetchJson, cache });
+    if (!geo) return { ok: false, error: `Could not determine coordinates for home location '${query}'.` };
+    lat = geo.lat;
+    lon = geo.lon;
+    label = geo.label;
+    source = "geocoded_home";
   }
+
+  span?.setAttribute("tool.weather.lat", Number(lat.toFixed(4)));
+  span?.setAttribute("tool.weather.lon", Number(lon.toFixed(4)));
+  span?.setAttribute("tool.weather.source", source);
 
   const cacheUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lon.toFixed(3)}&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=1`;
 
   let data = null;
-  const cache = typeof caches !== "undefined" ? caches.default : null;
-  const cacheReq = new Request(cacheUrl, { method: "GET" });
-  if (cache) {
+  const cacheReq = cache ? new Request(cacheUrl, { method: "GET" }) : null;
+  if (cache && cacheReq) {
     const cached = await cache.match(cacheReq);
     if (cached) data = await cached.json();
   }
   if (!data) {
-    data = await fetchJsonWithTimeout(cacheUrl, 4500);
-    if (cache) {
+    data = await fetchJson(cacheUrl, 4500);
+    if (cache && cacheReq) {
       await cache.put(
         cacheReq,
         new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=300" } }),
@@ -219,7 +394,7 @@ export async function executeTool(name, rawArgs, { profile, agent, realmMonitor 
         return res;
       }
       if (name === "get_weather") {
-        const res = await runWeather(args, profile);
+        const res = await runWeather(args, profile, { span });
         span?.setAttribute("tool.weather.location", res.location ?? String(args.location ?? ""));
         return res;
       }
