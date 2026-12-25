@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-24
 **Branch:** `build/firmware-installation`
-**Status:** design, awaiting review
+**Status:** approved 2026-12-24; §5 revised the same day after the measurements in §2a
 **Goal:** let the watch make verified HTTPS requests by itself, proven by one authenticated request
 to the LLM gateway. Sub-project 2 of 5 toward on-watch voice Q&A (see
 `2026-12-01-esp-hal-1.2-upgrade-design.md` §1).
@@ -49,6 +49,24 @@ responses, clear errors, and a debug-console command that makes one authenticate
   algorithms, `ecp-restartable`, reclaimed pool first. The smooth numbers came from a build with
   patched 6 KB buffers and a fragment limit. The first implementation task is to measure this one.
 
+### 2a. The chosen configuration, measured (2026-12-24)
+
+Unmodified crates, on the watch, against the real servers. The bytes went over USB through a relay on a
+Mac because WiFi was down, so CPU, freezes and TLS memory hold but total times and WiFi load do not.
+
+| `max_ops` 250 | Gateway | Deepgram | Limit |
+|---|---|---|---|
+| Longest freeze, first handshake | 47-49 ms (35 runs) | 278-281 ms (51 runs) | 60 / 400 ms |
+| Longest freeze, resumed | ≤ 5.7 ms (152) | ≤ 5.3 ms (387) | 20 ms |
+| Heap peak, with 6 KB socket buffers | 31.9 KB | 40.3 KB | |
+| Heap while open, first / resumed | 26.2 / 21.3 KB | 29.7 / 23.2 KB | |
+
+- **A chime survives a resumed handshake** (9 of 9) and is cut once by a first one (7 of 7).
+- **Deepgram forgets sessions after about 2-3 minutes** and sometimes sooner (11 of 398 refused). A
+  refusal turns into a full handshake with a 280 ms freeze, so never reconnect to it during playback.
+- **Memory layout decides whether games still start afterwards.** Allocating TLS from the bottom of the
+  pool, as first designed, blocked every game until reboot. §5 now uses the layout that worked.
+
 ## 3. Configuration
 
 | Choice | Value | Why |
@@ -58,7 +76,7 @@ responses, clear errors, and a debug-console command that makes one authenticate
 | Buffers | 8 KB in, 2 KB out | smallest stock size above Deepgram's 4.6 KB certificate message |
 | Ciphers | ChaCha20-Poly1305 and AES-GCM, in mbedTLS's default order | ChaCha20 comes first, and both servers pick it (checked 2026-12-24). The crate has no setting for the order |
 | Acceleration | SHA, RSA, ECC. Not AES | measured |
-| Roots | ISRG Root X1 and X2 (1.9 KB) | cover both servers |
+| Roots | X2 for the gateway, X1 for Deepgram (1.9 KB) | one per host: the gateway against X1 freezes 172 ms |
 | Checks | chain, hostname, dates | all shown to fail correctly in the spike |
 
 **Accepted risk:** without the library patch we cannot ask servers for smaller records. A server that
@@ -89,16 +107,24 @@ pub async fn connect(stack: Stack<'static>, host: Host) -> Result<TlsConn<'stati
 
 ## 5. Memory
 
-- **Pool:** TLS allocates from the 64 KB reclaimed pool first, then the main pool. The UI grows in the
-  main pool, so this keeps them apart. In the spike, TLS in the main pool left it ~300 B free. This
-  needs the reclaimed region tagged `External` as well as `Internal`, so TLS can ask for it by name;
-  WiFi and ordinary allocations see it as before. The heap logs that report PSRAM must not count it.
-- **Before connecting,** `connect` requires 45 KB free in total and one free block of 9 KB, else
-  `TlsError::NoMemory`. A running game holds 51 KB and will hit this; that is the intended answer.
+- **One block per connection, at the top of the 64 KB reclaimed pool:** 34,000 B for the gateway, 42,496 B
+  for Deepgram. mbedTLS allocates only inside it. After the handshake its unused end goes back to the
+  heap; on close all of it does. The UI can therefore never be stranded above TLS memory.
+  - This needs the reclaimed region tagged `External` as well as `Internal`, so TLS can ask for it by
+    name. WiFi and ordinary allocations see it as before. Logs that report PSRAM must not count it.
+  - Returning part of a block relies on esp-alloc's default LLFF heap. A build-time check rejects any
+    other `ESP_ALLOC_CONFIG_HEAP_ALGORITHM`.
+  - If the block fills up, allocations fail. They never spill into the UI's memory.
+- **Before connecting,** `connect` refuses with `TlsError::NoMemory` if a game's framebuffer is live, if
+  the block cannot be placed, or if less than 20 KB would remain free for the UI. The first draft's
+  45 KB test let a handshake start beside a running game.
+- **Saved sessions** (2.3 and 3.8 KB) also keep games from starting, so they are not kept for good. The
+  owner calls `tls::release()` when its screen closes. A Deepgram session older than 2 minutes is
+  dropped instead of offered.
 - **Our own buffers** use fallible allocation. A plain `vec![]` rebooted the watch in the spike.
-- **Static RAM and stack:** expect ~3.3-4.5 KB less stack margin. The default build has 9,984 B, but
-  `story,debug-console` has only 3,640 B and may go under. The gate decides; if it does, trim the main
-  heap by the shortfall. `STACK_FLOOR` is never lowered.
+- **Static RAM and stack:** measured 3.5 KB less stack margin: 6,520 B left on the default build and only
+  160 B on `story,debug-console`. That passes but leaves nothing for sub-projects 3-5. Main-heap trims
+  over ~1 KB risk games not starting. `STACK_FLOOR` is never lowered.
 - **Flash:** 210-465 KB of 1.5 MB free.
 
 ## 6. Time and randomness
@@ -112,8 +138,10 @@ pub async fn connect(stack: Stack<'static>, host: Host) -> Result<TlsConn<'stati
 ## 7. Errors
 
 `Busy`, `NoMemory`, `ClockNotSet`, `Dns`, `Tcp`, `Timeout`, `Certificate(flags)`, `RecordTooLarge`,
-`Closed`, `Protocol(code)`.
+`Truncated`, `Closed`, `Protocol(code)`.
 
+- A response with no declared length is complete only after a clean TLS close. A bare TCP close is
+  `Truncated`, because an attacker can cause one.
 - The memory hook counts failed allocations. If any failed during a handshake, the result is
   `NoMemory`, whatever code mbedTLS gave.
 - A failed resume is retried once as a full handshake, and the saved session is dropped.
