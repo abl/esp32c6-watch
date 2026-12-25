@@ -1,0 +1,8 @@
+[package]
+name = "https-proto"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pure HTTP/1.1 client framing for the on-watch HTTPS client: request-head builder and incremental response parser. Adversarial (parses untrusted server bytes). no_std, no heap, host-unit-tested."
+
+[dependencies]
