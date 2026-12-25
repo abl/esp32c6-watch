@@ -16,6 +16,23 @@ import {
   validateProfile,
 } from "./core.js";
 import { executeTool, toolDefinitionsFor } from "./tools.js";
+import {
+  DEFAULT_CLIENT_VERSION,
+  diffPresence,
+  displayPlayerName,
+  ensureAuthTokens,
+  extractPlayersFromList,
+  fetchBedrockWorlds,
+  fetchLivePlayers,
+  formatPresenceNotification,
+  formatRealmToolResult,
+  lookupGamertags,
+  parseNotifyTargets,
+  pollDeviceAuth,
+  selectRealmPlayers,
+  startDeviceAuth,
+  validateRealmConfig,
+} from "./realm.js";
 import { page } from "./page.js";
 
 const HEADERS = {
@@ -868,9 +885,13 @@ export class WatchAgent extends DurableObject {
           for (const call of calls.slice(0, 4)) {
             const toolName = call?.function?.name ?? "";
             const toolArgs = call?.function?.arguments ?? "{}";
+            const realmMonitor = this.ctx.exports?.RealmMonitor
+              ? this.ctx.exports.RealmMonitor.get(this.ctx.exports.RealmMonitor.idFromName("realm"))
+              : null;
             const result = await executeTool(toolName, toolArgs, {
               profile,
               agent: this,
+              realmMonitor,
               turnId,
               traceId,
               withSpan,
@@ -930,6 +951,613 @@ export class WatchAgent extends DurableObject {
 }
 
 // ============================================================================
+// RealmMonitor (singleton SQLite Durable Object)
+// Polls Microsoft Bedrock Realms presence, resolves Gamertags, pushes join
+// notifications to watch-wifi-list's FleetStore, and serves `get_minecraft_realm`.
+// ============================================================================
+
+const WORLDS_REFRESH_MS = 30 * 60 * 1000;
+const TOOL_STALE_MS = 45 * 1000;
+const TOOL_LIVE_POLL_TIMEOUT_MS = 4_000;
+
+export class RealmMonitor extends DurableObject {
+  #pollInFlight = null;
+
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS realm_config (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          enabled INTEGER NOT NULL DEFAULT 0,
+          realm_id TEXT NOT NULL DEFAULT '',
+          realm_name TEXT NOT NULL DEFAULT 'Minecraft Realm',
+          client_version TEXT NOT NULL DEFAULT '${DEFAULT_CLIENT_VERSION}',
+          notify_enabled INTEGER NOT NULL DEFAULT 1,
+          notify_leaves INTEGER NOT NULL DEFAULT 0,
+          notify_target TEXT NOT NULL DEFAULT '*',
+          cooldown_sec INTEGER NOT NULL DEFAULT 180
+        );
+        INSERT OR IGNORE INTO realm_config (id) VALUES (1);
+
+        CREATE TABLE IF NOT EXISTS realm_auth (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          refresh_token TEXT NOT NULL DEFAULT '',
+          access_token TEXT NOT NULL DEFAULT '',
+          access_expires_at INTEGER NOT NULL DEFAULT 0,
+          xbl_token TEXT NOT NULL DEFAULT '',
+          xbl_uhs TEXT NOT NULL DEFAULT '',
+          xbl_expires_at INTEGER NOT NULL DEFAULT 0,
+          realms_xsts TEXT NOT NULL DEFAULT '',
+          realms_xsts_expires_at INTEGER NOT NULL DEFAULT 0,
+          profile_xsts TEXT NOT NULL DEFAULT '',
+          profile_xsts_expires_at INTEGER NOT NULL DEFAULT 0,
+          owner_xuid TEXT NOT NULL DEFAULT '',
+          owner_gamertag TEXT NOT NULL DEFAULT '',
+          device_code TEXT NOT NULL DEFAULT '',
+          user_code TEXT NOT NULL DEFAULT '',
+          verification_uri TEXT NOT NULL DEFAULT '',
+          device_expires_at INTEGER NOT NULL DEFAULT 0,
+          device_interval INTEGER NOT NULL DEFAULT 5
+        );
+        INSERT OR IGNORE INTO realm_auth (id) VALUES (1);
+
+        CREATE TABLE IF NOT EXISTS realm_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          last_poll_at INTEGER NOT NULL DEFAULT 0,
+          last_ok_at INTEGER NOT NULL DEFAULT 0,
+          worlds_at INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT NOT NULL DEFAULT '',
+          worlds_json TEXT NOT NULL DEFAULT '[]',
+          online_count INTEGER NOT NULL DEFAULT 0,
+          seeded INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO realm_state (id) VALUES (1);
+
+        CREATE TABLE IF NOT EXISTS realm_players (
+          xuid TEXT PRIMARY KEY,
+          gamertag TEXT NOT NULL DEFAULT '',
+          nickname TEXT NOT NULL DEFAULT '',
+          online INTEGER NOT NULL DEFAULT 0,
+          joined_at INTEGER NOT NULL DEFAULT 0,
+          last_seen_at INTEGER NOT NULL DEFAULT 0,
+          last_notified_at INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+    });
+  }
+
+  #readConfig() {
+    const r = this.ctx.storage.sql.exec("SELECT * FROM realm_config WHERE id = 1").one();
+    return {
+      enabled: Boolean(r.enabled),
+      realmId: r.realm_id,
+      realmName: r.realm_name,
+      clientVersion: r.client_version || DEFAULT_CLIENT_VERSION,
+      notifyEnabled: Boolean(r.notify_enabled),
+      notifyLeaves: Boolean(r.notify_leaves),
+      notifyTarget: r.notify_target || "*",
+      cooldownSec: r.cooldown_sec,
+    };
+  }
+
+  #writeConfig(c) {
+    this.ctx.storage.sql.exec(
+      `UPDATE realm_config SET
+        enabled = ?, realm_id = ?, realm_name = ?, client_version = ?,
+        notify_enabled = ?, notify_leaves = ?, notify_target = ?, cooldown_sec = ?
+       WHERE id = 1`,
+      c.enabled ? 1 : 0,
+      c.realmId,
+      c.realmName,
+      c.clientVersion,
+      c.notifyEnabled ? 1 : 0,
+      c.notifyLeaves ? 1 : 0,
+      c.notifyTarget,
+      c.cooldownSec,
+    );
+  }
+
+  #readAuth() {
+    const r = this.ctx.storage.sql.exec("SELECT * FROM realm_auth WHERE id = 1").one();
+    return {
+      refreshToken: r.refresh_token,
+      accessToken: r.access_token,
+      accessExpiresAt: r.access_expires_at,
+      xblToken: r.xbl_token,
+      xblUhs: r.xbl_uhs,
+      xblExpiresAt: r.xbl_expires_at,
+      realmsXsts: r.realms_xsts,
+      realmsXstsExpiresAt: r.realms_xsts_expires_at,
+      profileXsts: r.profile_xsts,
+      profileXstsExpiresAt: r.profile_xsts_expires_at,
+      ownerXuid: r.owner_xuid,
+      ownerGamertag: r.owner_gamertag,
+      deviceCode: r.device_code,
+      userCode: r.user_code,
+      verificationUri: r.verification_uri,
+      deviceExpiresAt: r.device_expires_at,
+      deviceInterval: r.device_interval,
+    };
+  }
+
+  #writeAuth(a) {
+    this.ctx.storage.sql.exec(
+      `UPDATE realm_auth SET
+        refresh_token = ?, access_token = ?, access_expires_at = ?,
+        xbl_token = ?, xbl_uhs = ?, xbl_expires_at = ?,
+        realms_xsts = ?, realms_xsts_expires_at = ?,
+        profile_xsts = ?, profile_xsts_expires_at = ?,
+        owner_xuid = ?, owner_gamertag = ?,
+        device_code = ?, user_code = ?, verification_uri = ?,
+        device_expires_at = ?, device_interval = ?
+       WHERE id = 1`,
+      a.refreshToken || "",
+      a.accessToken || "",
+      a.accessExpiresAt || 0,
+      a.xblToken || "",
+      a.xblUhs || "",
+      a.xblExpiresAt || 0,
+      a.realmsXsts || "",
+      a.realmsXstsExpiresAt || 0,
+      a.profileXsts || "",
+      a.profileXstsExpiresAt || 0,
+      a.ownerXuid || "",
+      a.ownerGamertag || "",
+      a.deviceCode || "",
+      a.userCode || "",
+      a.verificationUri || "",
+      a.deviceExpiresAt || 0,
+      a.deviceInterval || 5,
+    );
+  }
+
+  #readState() {
+    const r = this.ctx.storage.sql.exec("SELECT * FROM realm_state WHERE id = 1").one();
+    let worlds = [];
+    try {
+      worlds = JSON.parse(r.worlds_json || "[]");
+    } catch {
+      worlds = [];
+    }
+    return {
+      lastPollAt: r.last_poll_at,
+      lastOkAt: r.last_ok_at,
+      worldsAt: r.worlds_at,
+      lastError: r.last_error,
+      worlds,
+      onlineCount: r.online_count,
+      seeded: Boolean(r.seeded),
+    };
+  }
+
+  #listPlayers() {
+    return this.ctx.storage.sql
+      .exec("SELECT * FROM realm_players ORDER BY online DESC, last_seen_at DESC, gamertag ASC")
+      .toArray()
+      .map((r) => ({
+        xuid: r.xuid,
+        gamertag: r.gamertag,
+        nickname: r.nickname,
+        online: Boolean(r.online),
+        joinedAt: r.joined_at,
+        lastSeenAt: r.last_seen_at,
+        lastNotifiedAt: r.last_notified_at,
+      }));
+  }
+
+  #upsertPlayerMeta(xuid, gamertag = "") {
+    if (!xuid) return;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO realm_players (xuid, gamertag)
+       VALUES (?, ?)
+       ON CONFLICT(xuid) DO UPDATE SET
+         gamertag = CASE WHEN excluded.gamertag != '' THEN excluded.gamertag ELSE realm_players.gamertag END`,
+      xuid,
+      gamertag,
+    );
+  }
+
+  /** Safe admin view: never returns OAuth or Xbox tokens. */
+  getAdminState() {
+    const config = this.#readConfig();
+    const auth = this.#readAuth();
+    const state = this.#readState();
+    const players = this.#listPlayers();
+    const now = Date.now();
+    const pendingAuth =
+      auth.deviceCode && auth.deviceExpiresAt > now
+        ? {
+            userCode: auth.userCode,
+            verificationUri: auth.verificationUri,
+            expiresAt: auth.deviceExpiresAt,
+            interval: auth.deviceInterval,
+          }
+        : null;
+    return {
+      config,
+      auth: {
+        connected: Boolean(auth.refreshToken),
+        ownerXuid: auth.ownerXuid,
+        ownerGamertag: auth.ownerGamertag,
+        pendingAuth,
+      },
+      fleetBound: Boolean(this.env.FLEET),
+      state: {
+        lastPollAt: state.lastPollAt,
+        lastOkAt: state.lastOkAt,
+        lastError: state.lastError,
+        onlineCount: state.onlineCount,
+        seeded: state.seeded,
+        worlds: state.worlds.map(({ id, name, state: st, owner, maxPlayers, expired }) => ({
+          id,
+          name,
+          state: st,
+          owner,
+          maxPlayers,
+          expired,
+        })),
+      },
+      players,
+    };
+  }
+
+  async startAuth() {
+    const flow = await startDeviceAuth();
+    const auth = this.#readAuth();
+    auth.deviceCode = flow.deviceCode;
+    auth.userCode = flow.userCode;
+    auth.verificationUri = flow.verificationUri;
+    auth.deviceExpiresAt = flow.expiresAt;
+    auth.deviceInterval = flow.interval;
+    this.#writeAuth(auth);
+    return {
+      userCode: flow.userCode,
+      verificationUri: flow.verificationUri,
+      expiresAt: flow.expiresAt,
+      interval: flow.interval,
+    };
+  }
+
+  async pollAuth() {
+    const auth = this.#readAuth();
+    if (!auth.deviceCode) return { status: "idle" };
+    if (Date.now() > auth.deviceExpiresAt) {
+      auth.deviceCode = "";
+      auth.userCode = "";
+      auth.verificationUri = "";
+      auth.deviceExpiresAt = 0;
+      this.#writeAuth(auth);
+      return { status: "expired", error: "Sign-in code expired. Click Connect to start a new one." };
+    }
+
+    const res = await pollDeviceAuth(auth.deviceCode);
+    if (res.status === "pending" || res.status === "slow_down") {
+      return { status: res.status };
+    }
+    if (res.status === "expired") {
+      auth.deviceCode = "";
+      auth.userCode = "";
+      auth.verificationUri = "";
+      auth.deviceExpiresAt = 0;
+      this.#writeAuth(auth);
+      return res;
+    }
+
+    // Approved! Save Live tokens and clear pending device code.
+    auth.refreshToken = res.refreshToken;
+    auth.accessToken = res.accessToken;
+    auth.accessExpiresAt = res.expiresAt;
+    auth.xblToken = "";
+    auth.xblUhs = "";
+    auth.xblExpiresAt = 0;
+    auth.realmsXsts = "";
+    auth.realmsXstsExpiresAt = 0;
+    auth.profileXsts = "";
+    auth.profileXstsExpiresAt = 0;
+    auth.deviceCode = "";
+    auth.userCode = "";
+    auth.verificationUri = "";
+    auth.deviceExpiresAt = 0;
+    this.#writeAuth(auth);
+
+    // Immediately discover realms and seed initial presence (without spamming alerts).
+    let setupError = "";
+    try {
+      await this.refreshWorlds({ autoSelect: true });
+      await this.pollPresence({ force: true });
+    } catch (e) {
+      setupError = e?.message ?? "Connected, but initial Realm query failed";
+    }
+    return { status: "complete", setupError, state: this.getAdminState() };
+  }
+
+  disconnectAuth() {
+    this.#writeAuth({});
+    this.ctx.storage.sql.exec("UPDATE realm_players SET online = 0");
+    this.ctx.storage.sql.exec(
+      "UPDATE realm_state SET last_error = '', online_count = 0, seeded = 0, worlds_json = '[]', worlds_at = 0 WHERE id = 1",
+    );
+    return { ok: true, state: this.getAdminState() };
+  }
+
+  updateConfig(input) {
+    const existing = this.#readConfig();
+    const state = this.#readState();
+    const next = validateRealmConfig(input, existing);
+    // If realmId changed and matches a known world, sync realmName unless user explicitly typed another.
+    if (next.realmId && next.realmId !== existing.realmId && !input.realmName) {
+      const w = state.worlds.find((x) => x.id === next.realmId);
+      if (w?.name) next.realmName = w.name.slice(0, 48);
+    }
+    // Reset seeded flag when switching Realms so the first poll on the new Realm doesn't spam.
+    if (next.realmId !== existing.realmId) {
+      this.ctx.storage.sql.exec("UPDATE realm_players SET online = 0");
+      this.ctx.storage.sql.exec("UPDATE realm_state SET seeded = 0, online_count = 0 WHERE id = 1");
+    }
+    this.#writeConfig(next);
+    return { ok: true, config: this.#readConfig(), state: this.getAdminState() };
+  }
+
+  updatePlayerNickname(rawXuid, rawNickname) {
+    const xuid = String(rawXuid ?? "").trim();
+    if (!/^[a-zA-Z0-9_-]{3,40}$/.test(xuid)) throw new BadInput("Invalid player XUID");
+    const nickname = String(rawNickname ?? "").trim().slice(0, 32);
+    if (/[\u0000-\u001f\u007f|]/.test(nickname)) throw new BadInput("Invalid characters in nickname");
+    this.ctx.storage.sql.exec(
+      `INSERT INTO realm_players (xuid, nickname)
+       VALUES (?, ?)
+       ON CONFLICT(xuid) DO UPDATE SET nickname = excluded.nickname`,
+      xuid,
+      nickname,
+    );
+    return { ok: true, players: this.#listPlayers() };
+  }
+
+  async refreshWorlds({ autoSelect = false } = {}) {
+    const config = this.#readConfig();
+    const auth = this.#readAuth();
+    const { auth: fresh, changed } = await ensureAuthTokens(auth, { needProfile: true });
+    if (changed) this.#writeAuth(fresh);
+
+    const worlds = await fetchBedrockWorlds({
+      uhs: fresh.xblUhs,
+      realmsXsts: fresh.realmsXsts,
+      clientVersion: config.clientVersion,
+    });
+
+    // Seed member directory from `/worlds` and resolve Gamertags so parents can set nicknames up front.
+    const memberXuids = [];
+    for (const w of worlds) {
+      for (const p of extractPlayersFromList(w.players.map((m) => (m && typeof m === "object" ? { ...m, online: true } : m)))) {
+        this.#upsertPlayerMeta(p.xuid, p.name);
+        if (!p.name) memberXuids.push(p.xuid);
+      }
+    }
+    if (fresh.ownerXuid) this.#upsertPlayerMeta(fresh.ownerXuid, fresh.ownerGamertag);
+
+    if (memberXuids.length && fresh.profileXsts) {
+      const existingByXuid = new Map(this.#listPlayers().map((p) => [p.xuid, p]));
+      const missing = memberXuids.filter((x) => !existingByXuid.get(x)?.gamertag);
+      if (missing.length) {
+        const gtMap = await lookupGamertags({ uhs: fresh.xblUhs, profileXsts: fresh.profileXsts, xuids: missing });
+        for (const [xuid, gt] of Object.entries(gtMap)) {
+          this.#upsertPlayerMeta(xuid, gt);
+        }
+      }
+    }
+
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "UPDATE realm_state SET worlds_json = ?, worlds_at = ?, last_error = '' WHERE id = 1",
+      JSON.stringify(worlds),
+      now,
+    );
+
+    if (autoSelect && worlds.length) {
+      const owned = fresh.ownerXuid ? worlds.find((w) => w.ownerUUID === fresh.ownerXuid && !w.expired) : null;
+      const picked = owned || worlds.find((w) => !w.expired) || worlds[0];
+      if (picked && !config.realmId) {
+        this.#writeConfig({
+          ...config,
+          enabled: true,
+          realmId: picked.id,
+          realmName: picked.name.slice(0, 48) || config.realmName,
+        });
+      }
+    }
+
+    return { ok: true, worlds, state: this.getAdminState() };
+  }
+
+  async #pushWatchNotification({ target, title, body }) {
+    if (!this.env.FLEET) {
+      console.warn(JSON.stringify({ event: "realm.notify.skipped", reason: "FLEET binding not configured", title, body }));
+      return false;
+    }
+    try {
+      const fleet = this.env.FLEET.getByName("fleet");
+      await fleet.postNotification({ target, title, body });
+      return true;
+    } catch (err) {
+      console.error(JSON.stringify({ event: "realm.notify.error", target, error: err?.message ?? String(err) }));
+      return false;
+    }
+  }
+
+  async pollPresence({ force = false } = {}) {
+    if (this.#pollInFlight) return this.#pollInFlight;
+    this.#pollInFlight = this.#doPollPresence({ force }).finally(() => {
+      this.#pollInFlight = null;
+    });
+    return this.#pollInFlight;
+  }
+
+  async #doPollPresence({ force }) {
+    const config = this.#readConfig();
+    const auth = this.#readAuth();
+    if (!auth.refreshToken) return { ok: false, skipped: "not_connected" };
+    if (!force && !config.enabled) return { ok: false, skipped: "disabled" };
+
+    const now = Date.now();
+    this.ctx.storage.sql.exec("UPDATE realm_state SET last_poll_at = ? WHERE id = 1", now);
+
+    try {
+      const state = this.#readState();
+      const needWorlds = !state.worlds.length || now - state.worldsAt > WORLDS_REFRESH_MS;
+      const { auth: fresh, changed } = await ensureAuthTokens(auth, { needProfile: needWorlds, now });
+      if (changed) this.#writeAuth(fresh);
+
+      let worlds = state.worlds;
+      if (needWorlds) {
+        worlds = await fetchBedrockWorlds({
+          uhs: fresh.xblUhs,
+          realmsXsts: fresh.realmsXsts,
+          clientVersion: config.clientVersion,
+        });
+        this.ctx.storage.sql.exec("UPDATE realm_state SET worlds_json = ?, worlds_at = ? WHERE id = 1", JSON.stringify(worlds), now);
+      }
+
+      const liveServers = await fetchLivePlayers({
+        uhs: fresh.xblUhs,
+        realmsXsts: fresh.realmsXsts,
+        clientVersion: config.clientVersion,
+      });
+
+      const selected = selectRealmPlayers({ liveServers, worlds, realmId: config.realmId });
+
+      // Update player table with any newly seen XUIDs and resolve missing Gamertags.
+      const existingRows = this.#listPlayers();
+      const prevByXuid = new Map(existingRows.map((p) => [p.xuid, p]));
+      const needLookup = [];
+      for (const p of selected.players) {
+        const prev = prevByXuid.get(p.xuid);
+        if (!p.name && !prev?.gamertag) needLookup.push(p.xuid);
+      }
+
+      let gtMap = {};
+      if (needLookup.length) {
+        const prof = await ensureAuthTokens(this.#readAuth(), { needProfile: true, now });
+        if (prof.changed) this.#writeAuth(prof.auth);
+        gtMap = await lookupGamertags({
+          uhs: prof.auth.xblUhs,
+          profileXsts: prof.auth.profileXsts,
+          xuids: needLookup,
+        });
+      }
+
+      const diff = diffPresence({
+        prevByXuid,
+        currentPlayers: selected.players,
+        now,
+        cooldownSec: config.cooldownSec,
+        seeded: state.seeded,
+      });
+
+      for (const p of diff.active) {
+        const gt = p.name || gtMap[p.xuid] || "";
+        this.ctx.storage.sql.exec(
+          `INSERT INTO realm_players (xuid, gamertag, online, joined_at, last_seen_at, last_notified_at)
+           VALUES (?, ?, 1, ?, ?, ?)
+           ON CONFLICT(xuid) DO UPDATE SET
+             gamertag = CASE WHEN excluded.gamertag != '' THEN excluded.gamertag ELSE realm_players.gamertag END,
+             online = 1,
+             joined_at = excluded.joined_at,
+             last_seen_at = excluded.last_seen_at,
+             last_notified_at = excluded.last_notified_at`,
+          p.xuid,
+          gt,
+          p.joinedAt,
+          now,
+          p.lastNotifiedAt,
+        );
+      }
+
+      for (const xuid of diff.wentOffline) {
+        this.ctx.storage.sql.exec("UPDATE realm_players SET online = 0 WHERE xuid = ?", xuid);
+      }
+
+      this.ctx.storage.sql.exec(
+        "UPDATE realm_state SET last_ok_at = ?, last_error = '', online_count = ?, seeded = 1 WHERE id = 1",
+        now,
+        diff.active.length,
+      );
+
+      // Push join (and optional leave) alerts to watch shade via FleetStore.
+      const updatedMap = new Map(this.#listPlayers().map((p) => [p.xuid, p]));
+      const targets = parseNotifyTargets(config.notifyTarget);
+      let notificationsSent = 0;
+
+      if (config.notifyEnabled && diff.joinedToNotify.length) {
+        const names = diff.joinedToNotify.map((x) => displayPlayerName(updatedMap.get(x)));
+        const msg = formatPresenceNotification({
+          event: "join",
+          names,
+          realmName: config.realmName || selected.realmName,
+        });
+        for (const target of targets) {
+          if (await this.#pushWatchNotification({ target, ...msg })) notificationsSent++;
+        }
+      }
+
+      if (config.notifyEnabled && config.notifyLeaves && diff.leftToNotify.length) {
+        const names = diff.leftToNotify.map((x) => displayPlayerName(updatedMap.get(x)));
+        const msg = formatPresenceNotification({
+          event: "leave",
+          names,
+          realmName: config.realmName || selected.realmName,
+        });
+        for (const target of targets) {
+          if (await this.#pushWatchNotification({ target, ...msg })) notificationsSent++;
+        }
+      }
+
+      return {
+        ok: true,
+        realmName: config.realmName || selected.realmName,
+        onlineCount: diff.active.length,
+        joinedCount: diff.joinedToNotify.length,
+        leftCount: diff.leftToNotify.length,
+        notificationsSent,
+      };
+    } catch (err) {
+      const msg = String(err?.message ?? err ?? "Realm poll failed").slice(0, 240);
+      this.ctx.storage.sql.exec("UPDATE realm_state SET last_error = ? WHERE id = 1", msg);
+      console.error(JSON.stringify({ event: "realm.poll.error", error: msg }));
+      return { ok: false, error: msg };
+    }
+  }
+
+  /** Fast status read for the watch `get_minecraft_realm` voice tool. */
+  async getStatusForTool() {
+    const auth = this.#readAuth();
+    const config = this.#readConfig();
+    const state = this.#readState();
+    const now = Date.now();
+
+    if (auth.refreshToken && (!state.lastOkAt || now - state.lastOkAt > TOOL_STALE_MS)) {
+      await Promise.race([
+        this.pollPresence({ force: true }).catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, TOOL_LIVE_POLL_TIMEOUT_MS)),
+      ]);
+    }
+
+    const latestConfig = this.#readConfig();
+    const latestState = this.#readState();
+    const onlinePlayers = this.#listPlayers().filter((p) => p.online);
+    return formatRealmToolResult({
+      connected: Boolean(auth.refreshToken),
+      enabled: latestConfig.enabled,
+      realmName: latestConfig.realmName,
+      onlinePlayers,
+      lastOkAt: latestState.lastOkAt,
+      lastError: latestState.lastError,
+      now: Date.now(),
+    });
+  }
+}
+
+// ============================================================================
 // Worker entrypoint (device API + Cloudflare Access parent /admin console)
 // ============================================================================
 
@@ -951,6 +1579,10 @@ function agentStub(ctx, profileId) {
   return ctx.exports.WatchAgent.get(ctx.exports.WatchAgent.idFromName(profileId));
 }
 
+function realmStub(ctx) {
+  return ctx.exports.RealmMonitor.get(ctx.exports.RealmMonitor.idFromName("realm"));
+}
+
 async function readJsonBody(req, maxBytes = 16_384) {
   const raw = (await req.text()).slice(0, maxBytes);
   try {
@@ -963,6 +1595,16 @@ async function readJsonBody(req, maxBytes = 16_384) {
 }
 
 export default {
+  async scheduled(controller, env, ctx) {
+    await withSpan("cron.realm_poll", { "cron.schedule": controller.cron ?? "" }, async (span) => {
+      const res = await realmStub(ctx).pollPresence({ force: false });
+      span?.setAttribute("realm.poll.ok", Boolean(res?.ok));
+      span?.setAttribute("realm.online_count", Number(res?.onlineCount ?? 0));
+      span?.setAttribute("realm.notifications_sent", Number(res?.notificationsSent ?? 0));
+      if (res?.skipped) span?.setAttribute("realm.poll.skipped", res.skipped);
+    });
+  },
+
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const traceId = traceIdFromHeader(req);
@@ -1024,6 +1666,36 @@ export default {
 
     // ---- Parent Admin UI & API (Cloudflare Access) ----
     if (url.pathname !== "/admin" && !url.pathname.startsWith("/admin/")) {
+      // ---- Minecraft Realm presence routes ----
+      if (p === "/admin/api/realm" && req.method === "GET") {
+        return json(await realmStub(ctx).getAdminState(), 200, extra);
+      }
+      if (p === "/admin/api/realm/auth/start" && req.method === "POST") {
+        return json(await realmStub(ctx).startAuth(), 200, extra);
+      }
+      if (p === "/admin/api/realm/auth/poll" && req.method === "POST") {
+        return json(await realmStub(ctx).pollAuth(), 200, extra);
+      }
+      if (p === "/admin/api/realm/auth/disconnect" && req.method === "POST") {
+        return json(await realmStub(ctx).disconnectAuth(), 200, extra);
+      }
+      if (p === "/admin/api/realm/config" && req.method === "PUT") {
+        const b = await readJsonBody(req);
+        return json(await realmStub(ctx).updateConfig(b), 200, extra);
+      }
+      if (p === "/admin/api/realm/worlds" && req.method === "POST") {
+        return json(await realmStub(ctx).refreshWorlds(), 200, extra);
+      }
+      if (p === "/admin/api/realm/poll" && req.method === "POST") {
+        const res = await realmStub(ctx).pollPresence({ force: true });
+        return json({ ...res, state: await realmStub(ctx).getAdminState() }, 200, extra);
+      }
+      m = /^\/admin\/api\/realm\/players\/([a-zA-Z0-9_-]{3,40})$/.exec(p);
+      if (m && req.method === "PUT") {
+        const b = await readJsonBody(req);
+        return json(await realmStub(ctx).updatePlayerNickname(m[1], b.nickname ?? ""), 200, extra);
+      }
+
       return reply("not found", 404, undefined, extra);
     }
 
@@ -1167,6 +1839,36 @@ export default {
           () => agentStub(ctx, profileId).parentRevertMemory(memId, b.auditId, { parentEmail: email, traceId }),
         );
         return json({ memory: mem }, 200, extra);
+      }
+
+      // ---- Minecraft Realm presence routes ----
+      if (p === "/admin/api/realm" && req.method === "GET") {
+        return json(await realmStub(ctx).getAdminState(), 200, extra);
+      }
+      if (p === "/admin/api/realm/auth/start" && req.method === "POST") {
+        return json(await realmStub(ctx).startAuth(), 200, extra);
+      }
+      if (p === "/admin/api/realm/auth/poll" && req.method === "POST") {
+        return json(await realmStub(ctx).pollAuth(), 200, extra);
+      }
+      if (p === "/admin/api/realm/auth/disconnect" && req.method === "POST") {
+        return json(await realmStub(ctx).disconnectAuth(), 200, extra);
+      }
+      if (p === "/admin/api/realm/config" && req.method === "PUT") {
+        const b = await readJsonBody(req);
+        return json(await realmStub(ctx).updateConfig(b), 200, extra);
+      }
+      if (p === "/admin/api/realm/worlds" && req.method === "POST") {
+        return json(await realmStub(ctx).refreshWorlds(), 200, extra);
+      }
+      if (p === "/admin/api/realm/poll" && req.method === "POST") {
+        const res = await realmStub(ctx).pollPresence({ force: true });
+        return json({ ...res, state: await realmStub(ctx).getAdminState() }, 200, extra);
+      }
+      m = /^\/admin\/api\/realm\/players\/([a-zA-Z0-9_-]{3,40})$/.exec(p);
+      if (m && req.method === "PUT") {
+        const b = await readJsonBody(req);
+        return json(await realmStub(ctx).updatePlayerNickname(m[1], b.nickname ?? ""), 200, extra);
       }
 
       return reply("not found", 404, undefined, extra);

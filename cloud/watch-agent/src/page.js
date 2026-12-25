@@ -56,6 +56,9 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
   .pill.pending { background:#3b2f0b; color:#fde047; border-color:#713f12; }
   .pill.locked { background:#172554; color:#93c5fd; border-color:#1e40af; }
   .pill.deleted { background:#1f1f23; color:#71717a; }
+  .pill.online { background:#14532d; color:#86efac; border-color:#166534; }
+  .code-box { background:#0c0f13; border:1px solid var(--accent); border-radius:8px; padding:14px; margin:12px 0; }
+  .code-big { font:700 24px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:3px; color:var(--accent); margin:8px 0; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-size:11px; text-transform:uppercase; }
@@ -77,6 +80,7 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
   <button id="tab-watches" class="active">Watches &amp; Profiles</button>
   <button id="tab-memories">Memories &amp; Audit</button>
   <button id="tab-turns">Conversation Log</button>
+  <button id="tab-realm">Minecraft Realm</button>
 </nav>
 <main>
   <div id="status" class="err hidden"></div>
@@ -127,6 +131,7 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
           <label><input type="checkbox" class="pf-tool" value="calculate" checked> Calculator</label>
           <label><input type="checkbox" class="pf-tool" value="remember" checked> Remember</label>
           <label><input type="checkbox" class="pf-tool" value="forget" checked> Forget</label>
+          <label><input type="checkbox" class="pf-tool" value="get_minecraft_realm" checked> Minecraft Realm</label>
           <label><input type="checkbox" id="pf-paused"> Paused</label>
         </div>
         <div class="row">
@@ -177,6 +182,65 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
       <div id="turns-table" class="muted">Select a profile…</div>
     </div>
   </section>
+
+  <section id="view-realm" class="hidden">
+    <div class="card">
+      <h2>Minecraft Bedrock Realm — Live Presence</h2>
+      <div class="row" id="realm-auth-bar">
+        <span id="realm-conn-pill" class="pill deleted">Not connected</span>
+        <button id="realm-connect" class="btn primary">Connect Microsoft Account</button>
+        <button id="realm-disconnect" class="btn danger hidden">Disconnect</button>
+        <button id="realm-poll-now" class="btn hidden">Poll Now</button>
+        <button id="realm-refresh" class="btn">Refresh</button>
+      </div>
+      <div id="realm-device-box" class="code-box hidden">
+        <div>Open <a id="realm-verify-link" href="https://www.microsoft.com/link" target="_blank" rel="noreferrer">https://www.microsoft.com/link</a> and sign in with the <strong>Realm owner</strong> Microsoft account, then enter this code:</div>
+        <div id="realm-user-code" class="code-big"></div>
+        <div id="realm-auth-hint" class="muted">Waiting for Microsoft sign-in approval…</div>
+      </div>
+      <div id="realm-live-summary" class="muted">Connect your Microsoft account to poll who is currently online on your Bedrock Realm.</div>
+    </div>
+
+    <div class="card">
+      <h2>Realm &amp; Watch Shade Notifications</h2>
+      <form id="realm-config-form">
+        <div class="row">
+          <label>Realm
+            <select id="rc-realm-id"></select>
+          </label>
+          <button type="button" id="rc-refresh-worlds" class="btn" style="margin-top:16px">Refresh Realms</button>
+          <label>Display name (watch &amp; voice)
+            <input id="rc-realm-name" maxlength="48" placeholder="Minecraft Realm">
+          </label>
+        </div>
+        <div class="row">
+          <label>Watch notification target (<code>*</code> = all, or comma-separated sigils)
+            <input id="rc-target" placeholder="*">
+          </label>
+          <label>Re-join alert cooldown (seconds)
+            <input id="rc-cooldown" type="number" min="0" max="3600" value="180">
+          </label>
+          <label>Bedrock Client-Version
+            <input id="rc-version" maxlength="24" value="1.26.70">
+          </label>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="rc-enabled"> Enable background polling (every 2 min)</label>
+          <label><input type="checkbox" id="rc-notify" checked> Push join alerts to watch shade</label>
+          <label><input type="checkbox" id="rc-leaves"> Also notify when players leave</label>
+        </div>
+        <div class="row">
+          <button type="submit" class="btn primary">Save Settings</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Player Nicknames</h2>
+      <p class="muted" style="margin-top:0">Assign friendly names (e.g. &ldquo;Sam&rdquo; instead of an Xbox Gamertag) for spoken Ask replies and watch shade alerts.</p>
+      <div id="realm-players-table" class="muted">No players seen yet.</div>
+    </div>
+  </section>
 </main>
 <script nonce="${nonce}">
 const CFG = ${cfg};
@@ -223,17 +287,19 @@ function traceNode(traceId) {
 }
 
 function switchTab(name) {
-  for (const t of ["watches", "memories", "turns"]) {
+  for (const t of ["watches", "memories", "turns", "realm"]) {
     $("tab-" + t).classList.toggle("active", t === name);
     $("view-" + t).classList.toggle("hidden", t !== name);
   }
   if (name === "memories") loadMemories();
   if (name === "turns") loadTurns();
+  if (name === "realm") loadRealm();
 }
 
 $("tab-watches").onclick = () => switchTab("watches");
 $("tab-memories").onclick = () => switchTab("memories");
 $("tab-turns").onclick = () => switchTab("turns");
+$("tab-realm").onclick = () => switchTab("realm");
 
 async function loadOverview() {
   try {
@@ -317,7 +383,7 @@ function fillProfileForm(p) {
   $("pf-model").value = p?.model || "";
   $("pf-prompt").value = p?.systemPrompt || "";
   $("pf-paused").checked = Boolean(p?.paused);
-  const allow = new Set(p?.allowedTools || ["get_time", "get_weather", "calculate", "remember", "forget"]);
+  const allow = new Set(p?.allowedTools || ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm"]);
   for (const cb of document.querySelectorAll(".pf-tool")) cb.checked = allow.has(cb.value);
 }
 
@@ -561,6 +627,220 @@ function renderTurns(turns) {
 $("turn-profile").onchange = loadTurns;
 $("turn-flagged").onchange = loadTurns;
 $("turn-refresh").onclick = loadTurns;
+
+// ---- Minecraft Realm tab ----
+let realmAuthTimer = null;
+
+function stopRealmAuthPoll() {
+  if (realmAuthTimer) {
+    clearTimeout(realmAuthTimer);
+    realmAuthTimer = null;
+  }
+}
+
+async function loadRealm() {
+  try {
+    const data = await api("/admin/api/realm");
+    renderRealm(data);
+  } catch (e) { showErr(e.message); }
+}
+
+function renderRealm(data) {
+  const { config, auth, fleetBound, state: st, players } = data;
+  const pill = $("realm-conn-pill");
+  if (auth.connected) {
+    pill.className = "pill online";
+    pill.textContent = "Connected" + (auth.ownerGamertag ? " · " + auth.ownerGamertag : "");
+  } else {
+    pill.className = "pill deleted";
+    pill.textContent = "Not connected";
+  }
+  $("realm-disconnect").classList.toggle("hidden", !auth.connected);
+  $("realm-poll-now").classList.toggle("hidden", !auth.connected);
+
+  if (auth.pendingAuth && !auth.connected) {
+    $("realm-device-box").classList.remove("hidden");
+    $("realm-verify-link").href = auth.pendingAuth.verificationUri;
+    $("realm-verify-link").textContent = auth.pendingAuth.verificationUri;
+    $("realm-user-code").textContent = auth.pendingAuth.userCode;
+    scheduleRealmAuthPoll(auth.pendingAuth.interval || 5);
+  } else {
+    $("realm-device-box").classList.add("hidden");
+    stopRealmAuthPoll();
+  }
+
+  // Live summary
+  const summary = $("realm-live-summary");
+  summary.innerHTML = "";
+  const online = (players || []).filter((p) => p.online);
+  if (!auth.connected) {
+    summary.append(el("span", { class: "muted", text: "Connect your Microsoft account to start polling your Bedrock Realm." }));
+  } else {
+    const row = el("div", { class: "row" });
+    if (online.length) {
+      row.append(el("strong", { text: "Online now: " }));
+      for (const p of online) {
+        row.append(el("span", { class: "pill online", text: p.nickname || p.gamertag || p.xuid }));
+      }
+    } else {
+      row.append(el("span", { class: "muted", text: "Nobody is online on the Realm right now." }));
+    }
+    summary.append(row);
+    const meta = [
+      "Last check: " + fmtTime(st.lastPollAt),
+      "Last OK: " + fmtTime(st.lastOkAt),
+      "Watch shade link: " + (fleetBound ? "connected (FleetStore)" : "not bound"),
+    ].join(" · ");
+    summary.append(el("div", { class: "muted", text: meta }));
+    if (st.lastError) {
+      summary.append(el("div", { class: "err", text: "Last error: " + st.lastError }));
+    }
+  }
+
+  // Realm selector & config form
+  const sel = $("rc-realm-id");
+  sel.innerHTML = "";
+  sel.append(el("option", { value: "", text: "— Auto (first owned Realm) —" }));
+  for (const w of st.worlds || []) {
+    const label = w.name + " (ID " + w.id + (w.expired ? ", expired" : "") + ")";
+    const opt = el("option", { value: w.id, text: label });
+    if (w.id === config.realmId) opt.selected = true;
+    sel.append(opt);
+  }
+  if (config.realmId && !(st.worlds || []).some((w) => w.id === config.realmId)) {
+    const opt = el("option", { value: config.realmId, text: "Realm " + config.realmId });
+    opt.selected = true;
+    sel.append(opt);
+  }
+  $("rc-realm-name").value = config.realmName || "Minecraft Realm";
+  $("rc-target").value = config.notifyTarget || "*";
+  $("rc-cooldown").value = config.cooldownSec ?? 180;
+  $("rc-version").value = config.clientVersion || "1.26.70";
+  $("rc-enabled").checked = Boolean(config.enabled);
+  $("rc-notify").checked = Boolean(config.notifyEnabled);
+  $("rc-leaves").checked = Boolean(config.notifyLeaves);
+
+  // Players nickname table
+  const pRoot = $("realm-players-table");
+  if (!players || !players.length) {
+    pRoot.textContent = "No Realm players discovered yet. Connect and click Refresh Realms or Poll Now.";
+  } else {
+    const tbl = el("table", {}, [
+      el("thead", {}, [el("tr", {}, ["Status", "Gamertag", "Friendly Nickname", "XUID", "Last Seen", ""].map((t) => el("th", { text: t })))]),
+    ]);
+    const tb = el("tbody");
+    for (const p of players) {
+      const nickInput = el("input", { value: p.nickname || "", maxlength: "32", placeholder: "e.g. Sam" });
+      const saveBtn = el("button", {
+        class: "btn sm primary",
+        text: "Save",
+        onclick: async () => {
+          try {
+            await api("/admin/api/realm/players/" + encodeURIComponent(p.xuid), {
+              method: "PUT",
+              body: JSON.stringify({ nickname: nickInput.value }),
+            });
+            await loadRealm();
+          } catch (e) { showErr(e.message); }
+        },
+      });
+      tb.append(el("tr", {}, [
+        el("td", {}, [el("span", { class: "pill " + (p.online ? "online" : "deleted"), text: p.online ? "online" : "offline" })]),
+        el("td", { text: p.gamertag || "—" }),
+        el("td", {}, [nickInput]),
+        el("td", {}, [el("code", { text: p.xuid })]),
+        el("td", { class: "muted", text: fmtTime(p.lastSeenAt) }),
+        el("td", {}, [saveBtn]),
+      ]));
+    }
+    tbl.append(tb);
+    pRoot.innerHTML = "";
+    pRoot.append(tbl);
+  }
+}
+
+function scheduleRealmAuthPoll(intervalSec) {
+  stopRealmAuthPoll();
+  realmAuthTimer = setTimeout(async () => {
+    try {
+      const res = await api("/admin/api/realm/auth/poll", { method: "POST", body: "{}" });
+      if (res.status === "complete") {
+        stopRealmAuthPoll();
+        if (res.setupError) showErr(res.setupError);
+        renderRealm(res.state);
+      } else if (res.status === "pending") {
+        scheduleRealmAuthPoll(intervalSec);
+      } else if (res.status === "slow_down") {
+        scheduleRealmAuthPoll(intervalSec + 3);
+      } else {
+        stopRealmAuthPoll();
+        if (res.error) showErr(res.error);
+        await loadRealm();
+      }
+    } catch (e) {
+      stopRealmAuthPoll();
+      showErr(e.message);
+    }
+  }, Math.max(3, intervalSec) * 1000);
+}
+
+$("realm-connect").onclick = async () => {
+  try {
+    const flow = await api("/admin/api/realm/auth/start", { method: "POST", body: "{}" });
+    $("realm-device-box").classList.remove("hidden");
+    $("realm-verify-link").href = flow.verificationUri;
+    $("realm-verify-link").textContent = flow.verificationUri;
+    $("realm-user-code").textContent = flow.userCode;
+    $("realm-auth-hint").textContent = "Waiting for Microsoft sign-in approval…";
+    scheduleRealmAuthPoll(flow.interval || 5);
+  } catch (e) { showErr(e.message); }
+};
+
+$("realm-disconnect").onclick = async () => {
+  if (!confirm("Disconnect Microsoft account from Realm monitoring?")) return;
+  try {
+    stopRealmAuthPoll();
+    const res = await api("/admin/api/realm/auth/disconnect", { method: "POST", body: "{}" });
+    renderRealm(res.state);
+  } catch (e) { showErr(e.message); }
+};
+
+$("realm-poll-now").onclick = async () => {
+  try {
+    const res = await api("/admin/api/realm/poll", { method: "POST", body: "{}" });
+    if (res.error) showErr(res.error);
+    if (res.state) renderRealm(res.state);
+  } catch (e) { showErr(e.message); }
+};
+
+$("realm-refresh").onclick = loadRealm;
+
+$("rc-refresh-worlds").onclick = async () => {
+  try {
+    const res = await api("/admin/api/realm/worlds", { method: "POST", body: "{}" });
+    if (res.state) renderRealm(res.state);
+  } catch (e) { showErr(e.message); }
+};
+
+$("realm-config-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  try {
+    const res = await api("/admin/api/realm/config", {
+      method: "PUT",
+      body: JSON.stringify({
+        realmId: $("rc-realm-id").value,
+        realmName: $("rc-realm-name").value,
+        notifyTarget: $("rc-target").value,
+        cooldownSec: Number($("rc-cooldown").value),
+        clientVersion: $("rc-version").value,
+        enabled: $("rc-enabled").checked,
+        notifyEnabled: $("rc-notify").checked,
+        notifyLeaves: $("rc-leaves").checked,
+      }),
+    });
+    if (res.state) renderRealm(res.state);
+  } catch (e) { showErr(e.message); }
+};
 
 loadOverview();
 </script>

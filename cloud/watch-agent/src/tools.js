@@ -102,6 +102,14 @@ const TOOL_SPECS = {
       },
     },
   },
+  get_minecraft_realm: {
+    type: "function",
+    function: {
+      name: "get_minecraft_realm",
+      description: "Check who is currently online on the family Minecraft Realm.",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+    },
+  },
 };
 
 export function toolDefinitionsFor(profile) {
@@ -186,7 +194,7 @@ function runTime(profile, now = new Date()) {
 }
 
 /** Execute one allowlisted tool call and return a JSON-serializable result object. */
-export async function executeTool(name, rawArgs, { profile, agent, turnId, traceId, withSpan }) {
+export async function executeTool(name, rawArgs, { profile, agent, realmMonitor = null, turnId, traceId, withSpan }) {
   const allowed = effectiveTools(profile);
   if (!allowed.includes(name)) {
     return { ok: false, error: `Tool '${name}' is not enabled for this watch.` };
@@ -247,6 +255,15 @@ export async function executeTool(name, rawArgs, { profile, agent, turnId, trace
         span?.setAttribute("memory.action", res.action ?? "noop");
         span?.setAttribute("memory.key", res.key ?? String(args.key ?? ""));
         span?.setAttribute("memory.actor", `agent:${turnId}`);
+        return res;
+      }
+      if (name === "get_minecraft_realm") {
+        if (!realmMonitor) {
+          return { ok: false, error: "Minecraft Realm monitor is not available." };
+        }
+        const res = await realmMonitor.getStatusForTool();
+        span?.setAttribute("realm.connected", Boolean(res.connected));
+        span?.setAttribute("realm.online_count", Number(res.online_count ?? 0));
         return res;
       }
       return { ok: false, error: `Unknown tool '${name}'.` };

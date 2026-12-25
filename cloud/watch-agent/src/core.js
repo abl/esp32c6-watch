@@ -7,9 +7,9 @@ const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const b64url = (s) => b64(s.replace(/-/g, "+").replace(/_/g, "/"));
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
 
-export const ALL_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget"];
-export const DEFAULT_CHILD_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget"];
-export const DEFAULT_ADULT_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget"];
+export const ALL_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm"];
+export const DEFAULT_CHILD_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm"];
+export const DEFAULT_ADULT_TOOLS = ["get_time", "get_weather", "calculate", "remember", "forget", "get_minecraft_realm"];
 export const MEMORY_POLICIES = ["auto", "review", "parent_only"];
 export const MAX_ANSWER_CHARS = 400;
 export const MAX_MEMORIES = 50;
@@ -262,7 +262,7 @@ export function buildSystemPrompt(profile, memories, nowDate = new Date()) {
   if (tools.length) {
     lines.push(
       `Profile timezone: ${profile.timezone}. Home location: ${profile.defaultLocation}.`,
-      `Use your tools (${tools.join(", ")}) whenever asked for the current time, weather, math calculations, or to remember/forget facts—never guess the time, weather, or multi-step math.`,
+      `Use your tools (${tools.join(", ")}) whenever asked for the current time, weather, math calculations, who is on the Minecraft Realm, or to remember/forget facts—never guess live facts or multi-step math.`,
     );
     if (profile.memoryPolicy === "review" && tools.includes("remember")) {
       lines.push("Note: new memories go to a parent for approval before becoming active.");

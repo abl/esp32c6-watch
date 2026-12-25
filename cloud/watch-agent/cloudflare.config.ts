@@ -1,4 +1,4 @@
-import { defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 const traceDestinations = (process.env.OTEL_TRACE_DESTINATIONS ?? "")
   .split(",")
@@ -22,7 +22,12 @@ export default defineConfig({
     exports: {
       WatchRegistry: exports.durableObject({ storage: "sqlite" }),
       WatchAgent: exports.durableObject({ storage: "sqlite" }),
+      RealmMonitor: exports.durableObject({ storage: "sqlite" }),
     },
+    env: {
+      FLEET: bindings.durableObject({ worker: "watch-wifi-list", exportName: "FleetStore" }),
+    },
+    triggers: [triggers.scheduled({ schedule: "*/2 * * * *" })],
     observability: {
       enabled: true,
       logs: {

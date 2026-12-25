@@ -63,7 +63,7 @@ test("admin console page renders Maynard default timezone, address, and coordina
 
 test("effectiveTools drops remember/forget under parent_only", () => {
   const p = validateProfile({ nickname: "Leo", role: "child", memoryPolicy: "parent_only" });
-  assert.deepEqual(effectiveTools(p), ["get_time", "get_weather", "calculate"]);
+  assert.deepEqual(effectiveTools(p), ["get_time", "get_weather", "calculate", "get_minecraft_realm"]);
 });
 
 test("isQuietHours handles overnight and daytime windows", () => {
