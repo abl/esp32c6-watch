@@ -1,6 +1,8 @@
 // Parent admin console served at /admin behind Cloudflare Access.
 // Zero external dependencies; strict nonce CSP.
 
+import { DEFAULT_LAT, DEFAULT_LOCATION, DEFAULT_LON, DEFAULT_TIMEZONE } from "./core.js";
+
 const esc = (s) =>
   String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -9,7 +11,14 @@ const esc = (s) =>
     .replace(/"/g, "&quot;");
 
 export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}) {
-  const cfg = JSON.stringify({ parentEmail, honeycombUrlTemplate }).replace(/</g, "\\u003c");
+  const cfg = JSON.stringify({
+    parentEmail,
+    honeycombUrlTemplate,
+    defaultTimezone: DEFAULT_TIMEZONE,
+    defaultLocation: DEFAULT_LOCATION,
+    defaultLat: DEFAULT_LAT,
+    defaultLon: DEFAULT_LON,
+  }).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -101,10 +110,10 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
           </label>
         </div>
         <div class="row">
-          <label>Timezone <input id="pf-tz" value="America/Los_Angeles"></label>
-          <label>Home location <input id="pf-loc" value="Seattle"></label>
-          <label>Lat <input id="pf-lat" type="number" step="0.0001" value="47.6"></label>
-          <label>Lon <input id="pf-lon" type="number" step="0.0001" value="-122.3"></label>
+          <label>Timezone <input id="pf-tz" value="${esc(DEFAULT_TIMEZONE)}"></label>
+          <label>Home location <input id="pf-loc" value="${esc(DEFAULT_LOCATION)}"></label>
+          <label>Lat <input id="pf-lat" type="number" step="0.0001" value="${DEFAULT_LAT}"></label>
+          <label>Lon <input id="pf-lon" type="number" step="0.0001" value="${DEFAULT_LON}"></label>
         </div>
         <div class="row">
           <label>Quiet start (HH:MM) <input id="pf-qstart" placeholder="20:30"></label>
@@ -298,10 +307,10 @@ function fillProfileForm(p) {
   $("pf-role").value = p?.role || "child";
   $("pf-age").value = p?.ageBand || "";
   $("pf-mempolicy").value = p?.memoryPolicy || "review";
-  $("pf-tz").value = p?.timezone || "America/Los_Angeles";
-  $("pf-loc").value = p?.defaultLocation || "Seattle";
-  $("pf-lat").value = p?.defaultLat ?? 47.6;
-  $("pf-lon").value = p?.defaultLon ?? -122.3;
+  $("pf-tz").value = p?.timezone || CFG.defaultTimezone;
+  $("pf-loc").value = p?.defaultLocation || CFG.defaultLocation;
+  $("pf-lat").value = p?.defaultLat ?? CFG.defaultLat;
+  $("pf-lon").value = p?.defaultLon ?? CFG.defaultLon;
   $("pf-qstart").value = p?.quietStart || "";
   $("pf-qend").value = p?.quietEnd || "";
   $("pf-limit").value = p?.dailyLimit ?? 0;

@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   BadInput,
+  DEFAULT_LAT,
+  DEFAULT_LOCATION,
+  DEFAULT_LON,
+  DEFAULT_TIMEZONE,
   buildSystemPrompt,
   deviceOk,
   effectiveTools,
@@ -13,6 +17,7 @@ import {
   validateMemoryInput,
   validateProfile,
 } from "../src/core.js";
+import { page } from "../src/page.js";
 
 test("normalizeSigil accepts valid sigils and rejects traversal/junk", () => {
   assert.equal(normalizeSigil("Eldritch-Oracle"), "eldritch-oracle");
@@ -38,10 +43,22 @@ test("validateProfile enforces child defaults and rejects bad timezones/quiet ho
   assert.equal(p.nickname, "Sam");
   assert.equal(p.memoryPolicy, "review");
   assert.equal(p.quietStart, "20:30");
+  assert.equal(p.timezone, "America/New_York");
+  assert.equal(p.defaultLocation, "48 Summer St, Maynard, MA");
+  assert.equal(p.defaultLat, 42.4337);
+  assert.equal(p.defaultLon, -71.4547);
 
   assert.throws(() => validateProfile({ nickname: "Sam", timezone: "Mars/Olympus" }), BadInput);
   assert.throws(() => validateProfile({ nickname: "Sam", quietStart: "20:00" }), BadInput);
   assert.throws(() => validateProfile({ nickname: "Sam", memoryPolicy: "yolo" }), BadInput);
+});
+
+test("admin console page renders Maynard default timezone, address, and coordinates", () => {
+  const html = page("test-nonce");
+  assert.match(html, new RegExp(`id="pf-tz" value="${DEFAULT_TIMEZONE}"`));
+  assert.match(html, new RegExp(`id="pf-loc" value="${DEFAULT_LOCATION}"`));
+  assert.match(html, new RegExp(`id="pf-lat"[^>]*value="${DEFAULT_LAT}"`));
+  assert.match(html, new RegExp(`id="pf-lon"[^>]*value="${DEFAULT_LON}"`));
 });
 
 test("effectiveTools drops remember/forget under parent_only", () => {

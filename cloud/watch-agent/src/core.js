@@ -13,10 +13,10 @@ export const DEFAULT_ADULT_TOOLS = ["get_time", "get_weather", "calculate", "rem
 export const MEMORY_POLICIES = ["auto", "review", "parent_only"];
 export const MAX_ANSWER_CHARS = 400;
 export const MAX_MEMORIES = 50;
-export const DEFAULT_TIMEZONE = "America/Los_Angeles";
-export const DEFAULT_LAT = 47.6;
-export const DEFAULT_LON = -122.3;
-export const DEFAULT_LOCATION = "Seattle";
+export const DEFAULT_TIMEZONE = "America/New_York";
+export const DEFAULT_LAT = 42.4337;
+export const DEFAULT_LON = -71.4547;
+export const DEFAULT_LOCATION = "48 Summer St, Maynard, MA";
 export const DEFAULT_MODEL = "cerebras/gpt-oss-120b";
 
 export class BadInput extends Error {}
