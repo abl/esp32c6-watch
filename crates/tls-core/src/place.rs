@@ -25,7 +25,8 @@ pub trait Pool {
 }
 
 /// The largest single allocation of at most `limit` bytes that `pool` can serve.
-pub(crate) fn largest(pool: &mut impl Pool, limit: usize) -> usize {
+/// Like [`place_at_top`], it must not be interrupted by other users of the pool.
+pub fn largest(pool: &mut impl Pool, limit: usize) -> usize {
     // Whether an allocation fits depends on its size alone, and a smaller one
     // always fits where a larger one does, so the limit can be found by halving.
     let (mut fits, mut too_big) = (0, (limit / UNIT).saturating_add(1));

@@ -30,5 +30,5 @@ mod record;
 
 pub use arena::{Arena, MIN_TRIM, UNIT};
 pub use fault::{Evidence, Fault};
-pub use place::{Pool, place_at_top};
+pub use place::{Pool, largest, place_at_top};
 pub use record::Records;

@@ -34,6 +34,12 @@
 //!   - `beep`             — play the 800 Hz/50 ms test tone on the shared TX
 //!                          ring (#23) — validates playback AND that the mic
 //!                          still captures afterwards (run `launch` Sound next)
+//!   - `https`            — one authenticated request to the LLM gateway, run by
+//!                          net_task once WiFi and NTP time are there; prints
+//!                          `[HTTPS] status=...`, sizes and timings, never the
+//!                          key or the content (feature `https`)
+//!   - `https release`    — free the saved TLS sessions, as a screen that uses
+//!                          HTTPS does when it closes
 //!   - `ping` / `help`
 
 use core::cell::RefCell;
@@ -323,6 +329,9 @@ pub async fn debug_console_task(mut usb: UsbSerialJtag<'static, Async>) -> ! {
     }
 }
 
+/// Listed in `help` only where it exists, like `heap`.
+const HELP_HTTPS: &str = if cfg!(feature = "https") { " | https [release]" } else { "" };
+
 fn handle_line(bytes: &[u8]) {
     let s = match core::str::from_utf8(bytes) {
         Ok(s) => s.trim(),
@@ -528,6 +537,23 @@ fn handle_line(bytes: &[u8]) {
             let _ = queue(Inject::Touch { point: None, swipe: None, start_y: 0, tap: false });
             println!("[DBGCON] ok chime sent={} first={}B err={}", sent, n, err);
         }
+        #[cfg(feature = "https")]
+        "https" => {
+            use crate::net::{net_task, tls};
+            match it.next() {
+                None if tls::Host::LlmGateway.name().is_none() => {
+                    println!("[DBGCON] err https: LLM_HOST is not set in this build");
+                }
+                None if net_task::send(net_task::NetCmd::Https) => println!("[DBGCON] ok https"),
+                None => println!("[DBGCON] err queue-full"),
+                Some("release") => {
+                    tls::release();
+                    let (free, largest) = crate::net::tls_mem::pool();
+                    println!("[DBGCON] ok https release, reclaimed free={free} largest={largest}");
+                }
+                Some(_) => println!("[DBGCON] err usage: https [release]"),
+            }
+        }
         "ping" => println!("[DBGCON] ok pong"),
         // Bracket an ARBITRARY runtime event with the heap-hooks size histogram
         // (#75). `heap_mark`/`heap_span` in main.rs only bracket boot spans
@@ -556,11 +582,11 @@ fn handle_line(bytes: &[u8]) {
         // in their own input rather than at their feature flags.
         #[cfg(feature = "heap-hooks")]
         "help" => println!(
-            "[DBGCON] cmds: tap <x> <y> | swipe up|down|left|right | launch <idx> | home | state | perf | beep | chime | ping | heap"
+            "[DBGCON] cmds: tap <x> <y> | swipe up|down|left|right | launch <idx> | home | state | perf | beep | chime | ping | heap{HELP_HTTPS}"
         ),
         #[cfg(not(feature = "heap-hooks"))]
         "help" => println!(
-            "[DBGCON] cmds: tap <x> <y> | swipe up|down|left|right | launch <idx> | home | state | perf | beep | chime | ping"
+            "[DBGCON] cmds: tap <x> <y> | swipe up|down|left|right | launch <idx> | home | state | perf | beep | chime | ping{HELP_HTTPS}"
         ),
         _ => println!("[DBGCON] err unknown: {}", cmd),
     }

@@ -122,7 +122,8 @@ src/
 │                  audio (shared I²S + ES8311), audio_out (playback seam),
 │                  es7210 (mic ADC), mic_capture, config (dual-slot record, v6)
 ├── net/           net_task (the sole radio owner), smol_mesh, familiar, weather,
-│                  mqtt_ha, mqtt_climate, voice_stt, ota_http, sigil, names
+│                  mqtt_ha, mqtt_climate, voice_stt, ota_http, sigil, names,
+│                  https + tls + tls_mem (verified HTTPS, `https` feature)
 ├── ui/            slint_shell, slint_platform
 ├── apps/          registry (single source of truth), session (suspend/resume/kill),
 │                  snake, world_snake, game2048, tetris, flappy, maze
@@ -133,7 +134,7 @@ src/
 └── main.rs        single Embassy event loop; owns all peripherals
 crates/           pure-logic `no_std` crates, host-unit-tested: climate-model, hunt, rssi,
                   finder, mic-dsp, scan-model, ota-proto, sigil-id, flash-guard,
-                  wled-wizmote — plus
+                  wled-wizmote, https-proto, tls-core — plus
                   the vendored i-slint-renderer-software fork (partial rendering v2)
 ui/slint/         the Slint scene: shell.slint, controls.slint (shared components),
                   theme.slint / theme_overlay.slint, and one file per page or overlay —

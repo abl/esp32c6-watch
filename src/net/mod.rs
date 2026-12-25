@@ -34,13 +34,13 @@ pub mod scry_client;
 pub mod smol_mesh;
 #[cfg(all(feature = "https", not(feature = "board-waveshare-c6")))]
 compile_error!("`https` is a C6 watch feature: its memory layout and crypto hardware are the ESP32-C6's");
-// Verified TLS connections (`https`), and the memory mbedTLS may use for them: a
-// block at the top of the reclaimed pool. Unwired until net/https.rs makes requests.
+// On-watch HTTPS (`https`): one request, on a verified TLS connection, in memory
+// that the UI never has to compete for.
 #[cfg(feature = "https")]
-#[allow(dead_code)]
+pub mod https;
+#[cfg(feature = "https")]
 pub mod tls;
 #[cfg(feature = "https")]
-#[allow(dead_code)]
 pub mod tls_mem;
 // Voice-to-text upload (STT bridge). Unwired until MC5 spawns it from main.rs;
 // silence dead-code until then rather than churn per-item attributes.

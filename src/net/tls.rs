@@ -130,6 +130,7 @@ const LLM_HOST_C: &CStr = match CStr::from_bytes_with_nul(&with_nul::<{ LLM_HOST
 pub enum Host {
     /// `LLM_HOST` at build time. This repository is public, so it is not here.
     LlmGateway,
+    #[allow(dead_code)] // first used by the voice screen's speech recognition
     Deepgram,
 }
 

@@ -86,6 +86,13 @@ impl Pool for Reclaimed {
     }
 }
 
+/// Free bytes in the pool, and the largest piece. A game needs one of 51 KB.
+pub fn pool() -> (usize, usize) {
+    // Held against the radio, as in `Block::open`.
+    let largest = critical_section::with(|_| tls_core::largest(&mut Reclaimed, POOL_LEN));
+    (HEAP.free_caps(MemoryCapability::External.into()), largest)
+}
+
 /// What a block is for. There is at most one of each.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Use {

@@ -28,6 +28,8 @@
 //!   45 s WiFi window, 3 attempts with re-arm between them — and because the
 //!   connect machine lives HERE, WiFi really can reconnect between attempts
 //!   mid-update (the #25 limitation).
+//! - [`NetCmd::Https`] queues the HTTPS proof request: it waits for WiFi and
+//!   the burst's NTP time, runs once, and prints its result.
 //!
 //! State flows back through [`snapshot`] (a `Copy` struct behind a blocking
 //! mutex: [`WifiPhase`], scan seq, [`OtaPhase`] progress, the mesh-pin
@@ -166,6 +168,11 @@ pub enum Hold {
     /// new-failure-source rule; appended last so no existing bit moves.
     #[cfg(feature = "scry")]
     Scry,
+    /// An HTTPS request pending/running. Raised and dropped internally by that
+    /// job, like `Ota`. Appended last. (With `scry` it would be a 9th bit, which
+    /// `ASSOC_HOLDS` refuses at build time; the two are for different boards.)
+    #[cfg(feature = "https")]
+    Https,
 }
 
 impl Hold {
@@ -181,6 +188,8 @@ impl Hold {
             Hold::Ota => "ota",
             #[cfg(feature = "scry")]
             Hold::Scry => "scry",
+            #[cfg(feature = "https")]
+            Hold::Https => "https",
             Hold::Phy => "phy",
             Hold::Story => "story",
         }
@@ -199,6 +208,10 @@ impl Hold {
 const SCRY_ASSOC_BIT: u8 = Hold::Scry.bit();
 #[cfg(not(feature = "scry"))]
 const SCRY_ASSOC_BIT: u8 = 0;
+#[cfg(feature = "https")]
+const HTTPS_ASSOC_BIT: u8 = Hold::Https.bit();
+#[cfg(not(feature = "https"))]
+const HTTPS_ASSOC_BIT: u8 = 0;
 
 const ASSOC_HOLDS: u8 = Hold::User.bit()
     | Hold::Burst.bit()
@@ -206,7 +219,8 @@ const ASSOC_HOLDS: u8 = Hold::User.bit()
     | Hold::Voice.bit()
     | Hold::Story.bit()
     | Hold::Ota.bit()
-    | SCRY_ASSOC_BIT;
+    | SCRY_ASSOC_BIT
+    | HTTPS_ASSOC_BIT;
 
 /// A command for the network owner. See the module docs for semantics.
 pub enum NetCmd {
@@ -222,6 +236,12 @@ pub enum NetCmd {
     /// Queue an OTA download; `None` = the baked `OTA_URL`. Ignored (logged)
     /// while an update is already pending.
     Ota { url: Option<UrlBuf> },
+    /// Make the HTTPS proof request (`net/https.rs`) once WiFi and NTP time are
+    /// there; the result goes to the log. Ignored (logged) while one is pending.
+    /// Sent by the debug console only.
+    #[cfg(feature = "https")]
+    #[cfg_attr(not(feature = "debug-console"), allow(dead_code))]
+    Https,
 }
 
 impl NetCmd {
@@ -232,6 +252,8 @@ impl NetCmd {
             NetCmd::Scan => "scan",
             NetCmd::SetCreds { .. } => "set-creds",
             NetCmd::Ota { .. } => "ota",
+            #[cfg(feature = "https")]
+            NetCmd::Https => "https",
         }
     }
 }
@@ -565,6 +587,9 @@ const BACKOFF_SECS: [u64; 4] = [2, 10, 60, 300];
 const BURST_GIVEUP: Duration = Duration::from_secs(180);
 /// OTA: how long a queued job waits for WiFi before failing (old executor).
 const OTA_WIFI_WINDOW: Duration = Duration::from_secs(45);
+/// HTTPS: how long a queued request waits for WiFi, and then for NTP time.
+#[cfg(feature = "https")]
+const HTTPS_WIFI_WINDOW: Duration = Duration::from_secs(45);
 /// OTA: download attempts before giving up (old executor's re-arm loop).
 const OTA_MAX_ATTEMPTS: u8 = 3;
 /// NTP retry cadence while the burst window is open (old inline machine).
@@ -651,6 +676,9 @@ struct St {
     scanning: bool,
     ota: Option<OtaJob>,
     ota_phase: OtaPhase,
+    /// A queued HTTPS request, since when.
+    #[cfg(feature = "https")]
+    https: Option<Instant>,
     /// The ELECTED mesh channel to PREFER on the next connect (a scan hint, not
     /// a target — see [`set_sta_config`]). Set by the mesh election, which is
     /// how association and ESP-NOW end up on the same channel: one radio, so
@@ -687,6 +715,14 @@ impl St {
     }
     fn assoc_want(&self) -> bool {
         self.has_creds() && (self.holds & ASSOC_HOLDS) != 0
+    }
+    /// A job is waiting for WiFi, against a deadline.
+    fn job_waiting(&self) -> bool {
+        #[cfg(feature = "https")]
+        if self.https.is_some() {
+            return true;
+        }
+        self.ota.is_some()
     }
     fn phy_want(&self) -> bool {
         self.assoc_want() || (self.holds & Hold::Phy.bit()) != 0 || self.scan_pending
@@ -785,6 +821,8 @@ pub async fn net_task(
         scanning: false,
         ota: None,
         ota_phase: OtaPhase::Idle,
+        #[cfg(feature = "https")]
+        https: None,
         prefer_ch: None,
         hint_fails: 0,
         force_ssid_only: false,
@@ -840,6 +878,17 @@ pub async fn net_task(
             }
         }
 
+        // HTTPS WiFi window, the same way.
+        #[cfg(feature = "https")]
+        if let Some(queued) = st.https {
+            let net_ready = st.connected && stack.config_v4().is_some();
+            if !net_ready && queued.elapsed() > HTTPS_WIFI_WINDOW {
+                println!("[HTTPS] failed: WiFi didn't come up within 45s");
+                st.https = None;
+                st.holds &= !Hold::Https.bit();
+            }
+        }
+
         publish(make_snap(&st, stack));
 
         // --- One action per iteration --------------------------------------
@@ -882,7 +931,7 @@ pub async fn net_task(
             if let Some(until) = st.backoff_until {
                 let now = Instant::now();
                 if now < until {
-                    pending_cmd = wait_cmd_or(until.duration_since(now), st.ota.is_some()).await;
+                    pending_cmd = wait_cmd_or(until.duration_since(now), st.job_waiting()).await;
                     continue;
                 }
                 st.backoff_until = None;
@@ -958,6 +1007,16 @@ pub async fn net_task(
             if !st.ntp_synced && Instant::now() >= st.next_ntp {
                 run_burst(stack, &mut st).await;
                 continue;
+            }
+            // After the burst, which brings the time that certificates are checked
+            // against. If NTP keeps failing, run anyway: the request then reports
+            // `ClockNotSet` instead of waiting forever.
+            #[cfg(feature = "https")]
+            if let Some(queued) = st.https {
+                if st.ntp_synced || queued.elapsed() > HTTPS_WIFI_WINDOW {
+                    run_https(stack, &mut st).await;
+                    continue;
+                }
             }
             // #90: the announce check used to ride ONLY the boot burst
             // (nested inside the NTP-Ok arm), so a retained announce
@@ -1054,6 +1113,17 @@ fn apply_cmd(st: &mut St, cmd: NetCmd) {
                 st.ota_phase = OtaPhase::WaitingWifi;
                 st.holds |= Hold::Ota.bit();
                 println!("[OTA] queued (hold mask {:#04x})", st.holds);
+            }
+        }
+        #[cfg(feature = "https")]
+        NetCmd::Https => {
+            if st.https.is_some() {
+                println!("[HTTPS] request ignored (one already pending)");
+            } else {
+                st.https = Some(Instant::now());
+                st.holds |= Hold::Https.bit();
+                st.backoff_until = None; // a user action, as for Raise
+                println!("[HTTPS] queued (hold mask {:#04x})", st.holds);
             }
         }
     }
@@ -1726,10 +1796,24 @@ async fn run_ota(stack: Stack<'static>, flash: &'static crate::FlashMutex, st: &
     }
 }
 
+/// The queued HTTPS request. Runs here rather than in a task of its own because
+/// a task's future is static RAM; it waits with `await` like every other job, so
+/// the UI and the mesh go on. Commands queue up meanwhile, for 60 s at most.
+#[cfg(feature = "https")]
+async fn run_https(stack: Stack<'static>, st: &mut St) {
+    // On the heap for as long as it runs, not in this task's future.
+    match crate::net::https::try_pin(crate::net::https::proof(stack)) {
+        Some(proof) => proof.await,
+        None => println!("[HTTPS] failed: no memory to start"),
+    }
+    st.https = None;
+    st.holds &= !Hold::Https.bit();
+}
+
 /// Wait out (part of) a backoff, interruptible by a command. Capped at 5 s
-/// while an OTA is queued so its 45 s WiFi window stays accurate.
-async fn wait_cmd_or(d: Duration, ota_pending: bool) -> Option<NetCmd> {
-    let d = if ota_pending {
+/// while a job is queued so its 45 s WiFi window stays accurate.
+async fn wait_cmd_or(d: Duration, job_waiting: bool) -> Option<NetCmd> {
+    let d = if job_waiting {
         d.min(Duration::from_secs(5))
     } else {
         d
@@ -1760,7 +1844,7 @@ async fn idle_wait(controller: &WifiController<'static>, st: &St) -> Option<NetC
             Either3::Third(()) => None,
         }
     } else {
-        let tick = if st.ota.is_some() {
+        let tick = if st.job_waiting() {
             Duration::from_secs(5)
         } else {
             Duration::from_secs(60)
