@@ -67,7 +67,7 @@ MANIFEST="$TMP/watch.bin.manifest"
 TARGET_FILE="$TMP/target.txt"
 
 echo "cloud_ota_push: converting ELF -> app image ..."
-espflash save-image --chip esp32c6 "$ELF" "$BIN"
+espflash save-image --chip esp32c6 --flash-size 16mb --partition-table "$ROOT/partitions.csv" "$ELF" "$BIN"
 
 SIZE="$(stat -f%z "$BIN" 2>/dev/null || stat -c%s "$BIN")"
 SHA="$(shasum -a 256 "$BIN" | awk '{print $1}')"
