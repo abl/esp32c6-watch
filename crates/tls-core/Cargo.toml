@@ -3,7 +3,7 @@ name = "tls-core"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "The parts of the on-watch TLS client that need no hardware: the bounded memory block mbedTLS allocates in, and its placement at the top of a heap. no_std, host-unit-tested."
+description = "The parts of the on-watch TLS client that need no hardware: the bounded memory block mbedTLS allocates in, its placement at the top of a heap, record sizes and error causes. no_std, host-unit-tested."
 
 [dependencies]
 # The allocator inside the block. Not a new download: it is what esp-alloc's default LLFF heap uses.

@@ -1646,6 +1646,9 @@ async fn run_burst(stack: Stack<'static>, st: &mut St) {
         Ok(unix) => {
             st.ntp_synced = true;
             st.burst_since = None;
+            // The one source of time for certificate checks; see net/tls.rs.
+            #[cfg(feature = "https")]
+            crate::net::tls::set_clock(unix);
             post_ntp(unix);
             println!("[NTP] unix={unix} - posted to main (RTC + mesh authority)");
             // MQTT burst to Home Assistant while the window is open.

@@ -5,6 +5,9 @@
 //!   gets one per connection and cannot reach any other memory.
 //! - [`place_at_top`]: takes such a block from the high end of a heap's largest
 //!   hole, where it does the least harm.
+//! - [`Records`]: reads the record sizes off an encrypted stream.
+//! - [`Evidence`]: tells running out of memory, an oversized record and a bad
+//!   certificate apart, which mbedTLS does not.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -21,7 +24,11 @@
 )]
 
 mod arena;
+mod fault;
 mod place;
+mod record;
 
 pub use arena::{Arena, MIN_TRIM, UNIT};
+pub use fault::{Evidence, Fault};
 pub use place::{Pool, place_at_top};
+pub use record::Records;

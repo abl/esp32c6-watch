@@ -2528,6 +2528,7 @@ dependencies = [
  "esp-storage",
  "flash-guard",
  "heapless 0.9.3",
+ "https-proto",
  "hunt",
  "log",
  "mbedtls-rs",

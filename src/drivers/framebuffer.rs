@@ -56,6 +56,10 @@ const LUT_332_TO_565: [u16; 256] = {
     lut
 };
 
+/// How many exist: 0 or 1, and 2 for a moment when one replaces another.
+#[cfg(feature = "https")]
+static LIVE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 pub struct Framebuffer {
     /// Half-res RGB332 backing store (FB_WIDTH * FB_HEIGHT bytes).
     buf: Vec<u8>,
@@ -73,7 +77,16 @@ impl Framebuffer {
         let mut row: Vec<u16> = Vec::new();
         row.try_reserve_exact(WIDTH).ok()?;
         row.resize(WIDTH, 0);
+        #[cfg(feature = "https")]
+        LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Some(Self { buf, row })
+    }
+
+    /// Whether a game is running. It and a TLS connection do not fit in memory
+    /// together, and starting one beside it crashed the watch.
+    #[cfg(feature = "https")]
+    pub fn live() -> bool {
+        LIVE.load(core::sync::atomic::Ordering::Relaxed) > 0
     }
 
     /// Flush the whole frame to the panel: expand RGB332 -> RGB565 and
@@ -94,6 +107,13 @@ impl Framebuffer {
             display.bus_mut().stream_pixels(&self.row);
         }
         display.bus_mut().end_pixels();
+    }
+}
+
+#[cfg(feature = "https")]
+impl Drop for Framebuffer {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 

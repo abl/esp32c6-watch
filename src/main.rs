@@ -1968,6 +1968,11 @@ async fn main(_spawner: Spawner) -> ! {
         }
     }
 
+    // The crypto hardware belongs to TLS alone, hence taken here by type. Costs
+    // nothing until something connects.
+    #[cfg(feature = "https")]
+    crate::net::tls::init(peripherals.SHA, peripherals.RSA, peripherals.ECC);
+
     // === Radio: WiFi STA + BLE, both OFF at boot (see the S3 power notes) ===
     // `WifiController::new` starts the driver with a default config; net_task
     // applies the real station config on the first toggle.
@@ -2140,6 +2145,11 @@ async fn main(_spawner: Spawner) -> ! {
     // burst's NTP query starts. Worst overlap = DHCP + DNS + burst + session
     // (draining) + STT = 5; SocketSet::add PANICS when full, so the headroom
     // is correctness, not comfort (~200B of .bss).
+    // HTTPS (net/tls.rs) adds nothing to this: its one socket is another of the
+    // transient ones inside net_task, which does one thing at a time, and a retry
+    // drops the old socket before making the next. net/tls.rs allows one
+    // connection in total, but calling it from anywhere other than net_task would
+    // be a 6th socket in the overlap above, so that needs a 6th slot first.
     static RESOURCES: StaticCell<embassy_net::StackResources<5>> = StaticCell::new();
     // Seeds the first TCP source port and the ISNs, so it must differ on every
     // boot. A constant made each boot replay the same ports: the weather fetch
