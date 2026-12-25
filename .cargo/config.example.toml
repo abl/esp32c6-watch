@@ -16,3 +16,10 @@ target = "riscv32imac-unknown-none-elf"
 # Copy to .cargo/config.toml and add under [env]:
 #   WIFI_SSID="YourNetwork"
 #   WIFI_PASS="YourPassword"
+#
+# On-watch HTTPS (feature `https`). Host name only: no https://, port or path. It is
+# compiled in and the certificate is checked against it. Without it `https` reports
+# "LLM_HOST is not set". The server's certificate must chain to ISRG Root X2.
+#   LLM_HOST="llm.example.com"
+#   BIFROST_API_KEY="your-gateway-key"
+# Keys end up readable in the firmware image. Never share an ELF or .bin built with them.

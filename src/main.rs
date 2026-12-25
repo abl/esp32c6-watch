@@ -1160,7 +1160,14 @@ async fn main(_spawner: Spawner) -> ! {
     // walks the regions IN ORDER and falls through on failure, so every ordinary
     // Rust allocation that the main pool cannot satisfy is retried here. It is the
     // fallback that decides whether a 4 KB renderer request panics (#75).
+    #[cfg(not(feature = "https"))]
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
+    // The same region and size, tagged so that TLS can ask for this pool by name.
+    #[cfg(feature = "https")]
+    // SAFETY: called once, right after the main region.
+    unsafe {
+        crate::net::tls_mem::register_reclaimed_pool();
+    }
 
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);

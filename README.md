@@ -87,8 +87,13 @@ Radios (WiFi/BLE) are **off at boot** and toggled from the watchface.
 
 Requires the stable Rust toolchain with the RISC-V bare-metal target (pinned in [`rust-toolchain.toml`](rust-toolchain.toml) — `riscv32imac-unknown-none-elf`) and [`espflash`](https://github.com/esp-rs/espflash).
 
+The default `https` feature compiles mbedTLS from source, which also needs **clang, cmake and ninja**. On macOS Apple's clang will not do, because it cannot target RISC-V; put Homebrew's LLVM first on the `PATH`. To build without these tools, leave the feature out: `--no-default-features --features board-waveshare-c6,tts`.
+
 ```sh
-# 1. Install the flash tool
+# 1. Install the build tools and the flash tool
+brew install llvm@22 cmake ninja    # macOS, then:
+export PATH="$(brew --prefix llvm@22)/bin:$PATH"
+sudo apt-get install clang libclang-dev cmake ninja-build    # Debian/Ubuntu
 cargo install espflash
 
 # 2. Configure WiFi credentials — creds live only in your local

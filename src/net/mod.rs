@@ -32,6 +32,13 @@ pub mod sigil;
 #[cfg(feature = "scry")]
 pub mod scry_client;
 pub mod smol_mesh;
+#[cfg(all(feature = "https", not(feature = "board-waveshare-c6")))]
+compile_error!("`https` is a C6 watch feature: its memory layout and crypto hardware are the ESP32-C6's");
+// The memory mbedTLS allocates in (`https`): a block at the top of the reclaimed
+// pool. Unwired until net/tls.rs opens connections.
+#[cfg(feature = "https")]
+#[allow(dead_code)]
+pub mod tls_mem;
 // Voice-to-text upload (STT bridge). Unwired until MC5 spawns it from main.rs;
 // silence dead-code until then rather than churn per-item attributes.
 #[allow(dead_code)]

@@ -103,7 +103,7 @@ jobs:
       # the boot-time stack floor on a developer's build. A gate measuring a
       # different artifact than what ships is worse than no gate.
       #
-      # The other vars reach `option_env!` (WIFI/MQTT/HA/OTA). Absent, they are
+      # The other vars reach `option_env!` (WIFI/MQTT/HA/OTA/LLM). Absent, they are
       # `None` and some code becomes unreachable and is stripped; present, the
       # same code is linked as in a real build. They only need to EXIST and be
       # representative in shape — these are obvious placeholders and NOT
@@ -126,6 +126,8 @@ jobs:
           MQTT_PASS = "ci-placeholder-not-a-secret"
           HA_HTTP = "10.0.0.1:8124"
           OTA_URL = "http://10.0.0.1:8000/watch.bin"
+          LLM_HOST = "llm.example.com"
+          BIFROST_API_KEY = "ci-placeholder-not-a-secret"
           EOF
 
       # nm/readelf read _bss_end / _stack_start and the ROM high-water straight
@@ -140,6 +142,12 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y binutils
           fi
+
+      # The `https` feature compiles mbedTLS from source and generates its bindings.
+      - name: Install mbedTLS build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake ninja-build
 
       # Fails on: a combo that will not link, or one whose stack gap is under
       # STACK_FLOOR — which the script parses out of src/main.rs, so the gate and

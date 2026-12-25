@@ -76,6 +76,12 @@ jobs:
           ESP_LOG = "info"
           EOF
 
+      # The `https` feature compiles mbedTLS from source and generates its bindings.
+      - name: Install mbedTLS build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev cmake ninja-build
+
       - name: Build firmware (release)
         run: cargo build --release --bin esp32c6-watch
 
