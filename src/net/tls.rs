@@ -711,6 +711,9 @@ async fn open(
             // Cloudflare sends a P-384 one. The key exchange still uses P-256.
             key_exchange_groups: Some(match host {
                 Host::WifiList => &[TlsGroup::Secp256r1, TlsGroup::Secp384r1],
+                Host::LlmGateway if LLM_HOST_CLOUDFLARE => {
+                    &[TlsGroup::Secp256r1, TlsGroup::Secp384r1]
+                }
                 _ => &[TlsGroup::Secp256r1],
             }),
             // 1.3 is always compiled in, but has no restartable curve arithmetic.
