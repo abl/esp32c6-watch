@@ -178,6 +178,7 @@ mod speech {
     use crate::net::voice_tts::{pump, Pump, Spoken, StreamGuard};
     use crate::peripherals::audio::Es8311;
     use crate::peripherals::audio_out::{self, PLAY_CHUNK};
+    use stt_proto::voice::TtsVoice;
 
     /// Audio kept ahead: 1 s, or half of that when memory is short.
     const RING: [usize; 2] = [16 * 1024, 8 * 1024];
@@ -192,8 +193,9 @@ mod speech {
     /// 40 s. A server that never stops must not hold the speaker for ever.
     const MAX_AUDIO: usize = 40 * 16_000;
 
-    const HEAD: [&str; 3] = [
-        "POST /v1/speak?model=aura-2-thalia-en&encoding=mulaw&sample_rate=16000&container=none \
+    const HEAD: [&str; 4] = [
+        "POST /v1/speak?model=",
+        "&encoding=mulaw&sample_rate=16000&container=none \
          HTTP/1.1\r\nHost: api.deepgram.com\r\n\
          Content-Type: application/json\r\nAuthorization: Token ",
         "\r\nContent-Length: ",
@@ -239,13 +241,14 @@ mod speech {
     pub async fn speak<I: I2c>(
         stack: Stack<'static>,
         text: &str,
+        voice: TtsVoice,
         amp: &mut Output<'static>,
         codec: &mut Es8311<I>,
         should_stop: &mut dyn FnMut() -> bool,
     ) -> Result<Spoken, &'static str> {
         let ring = RefCell::new(Ring::default());
         let download = async {
-            let result = fetch(stack, text, &ring).await;
+            let result = fetch(stack, text, voice, &ring).await;
             ring.borrow_mut().end = Some(result);
             pending::<()>().await // the player decides when it is over
         };
@@ -314,7 +317,12 @@ mod speech {
         Ok(outcome)
     }
 
-    async fn fetch(stack: Stack<'static>, text: &str, ring: &RefCell<Ring>) -> Result<(), &'static str> {
+    async fn fetch(
+        stack: Stack<'static>,
+        text: &str,
+        voice: TtsVoice,
+        ring: &RefCell<Ring>,
+    ) -> Result<(), &'static str> {
         let late = |_| "Voice service timed out";
         let mut conn = with_timeout(START_TIMEOUT, async {
             loop {
@@ -337,7 +345,7 @@ mod speech {
 
         let mut total = 0;
         for piece in tts_proto::pieces(text, PIECE) {
-            total += fetch_piece(&mut conn, piece, ring).await?;
+            total += fetch_piece(&mut conn, piece, voice, ring).await?;
             if total >= MAX_AUDIO {
                 break;
             }
@@ -349,7 +357,12 @@ mod speech {
 
     /// One request and its response; the connection can then take the next one. Returns the
     /// number of bytes.
-    async fn fetch_piece(conn: &mut TlsConn<'_>, piece: &str, ring: &RefCell<Ring>) -> Result<usize, &'static str> {
+    async fn fetch_piece(
+        conn: &mut TlsConn<'_>,
+        piece: &str,
+        voice: TtsVoice,
+        ring: &RefCell<Ring>,
+    ) -> Result<usize, &'static str> {
         let mut body = String::<{ 2 * PIECE + 16 }>::new();
         (|| {
             body.push_str("{\"text\":\"").ok()?;
@@ -359,7 +372,7 @@ mod speech {
         .ok_or("Answer too long to speak")?;
         let mut digits = [0; 5];
         let length = decimal(body.len(), &mut digits);
-        for part in [HEAD[0], deepgram::KEY, HEAD[1], length, HEAD[2]] {
+        for part in [HEAD[0], voice.model(), HEAD[1], deepgram::KEY, HEAD[2], length, HEAD[3]] {
             conn.stream(part.as_bytes()).await.map_err(explain)?;
         }
         conn.write(body.as_bytes()).await.map_err(explain)?;

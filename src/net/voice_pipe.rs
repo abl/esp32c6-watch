@@ -28,7 +28,7 @@ use embassy_net::Stack;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use esp_println::println;
 use heapless::String;
-use stt_proto::voice::{Event, Reader};
+use stt_proto::voice::{Event, Reader, TtsVoice};
 use stt_proto::{frame, Error, BINARY, FRAME_EXTRA, TEXT};
 
 use crate::peripherals::mic_capture::MicReceiver;
@@ -199,13 +199,15 @@ pub async fn open_and_upload(
     min_chunks: u32,
     ask_mode: bool,
     speak: bool,
+    voice: TtsVoice,
     schedule: &str,
 ) -> Result<Option<Box<VoiceSession>>, &'static str> {
-    let result = run_upload(stack, buf, rx, min_chunks, ask_mode, speak, schedule).await;
+    let result = run_upload(stack, buf, rx, min_chunks, ask_mode, speak, voice, schedule).await;
     buf.borrow_mut().over = true;
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_upload(
     stack: Stack<'static>,
     buf: &RefCell<CaptureBuf>,
@@ -213,6 +215,7 @@ async fn run_upload(
     min_chunks: u32,
     ask_mode: bool,
     speak: bool,
+    voice: TtsVoice,
     schedule: &str,
 ) -> Result<Option<Box<VoiceSession>>, &'static str> {
     // 1. Wait for WiFi + DHCP while CaptureBuf compresses mic audio in RAM.
@@ -268,7 +271,7 @@ async fn run_upload(
 
     // 3. Open TLS + WebSocket `/v1/voice`.
     let started = Instant::now();
-    let mut session = with_timeout(OPEN_TIMEOUT, open(stack, buf, ask_mode, speak, schedule))
+    let mut session = with_timeout(OPEN_TIMEOUT, open(stack, buf, ask_mode, speak, voice, schedule))
         .await
         .unwrap_or_else(|_| {
             println!("[VOICE] not open after {} s", OPEN_TIMEOUT.as_secs());
@@ -293,6 +296,7 @@ async fn open(
     buf: &RefCell<CaptureBuf>,
     ask_mode: bool,
     speak: bool,
+    voice: TtsVoice,
     schedule: &str,
 ) -> Result<Box<VoiceSession>, &'static str> {
     let host = Host::LlmGateway.name().ok_or("Voice host not configured")?;
@@ -312,13 +316,14 @@ async fn open(
 
     let mode = if ask_mode { "ask" } else { "stt" };
     let speak_flag = if ask_mode && speak { "1" } else { "0" };
+    let voice_model = voice.model();
     let sigil = crate::net::sigil::get().sigil.as_str();
 
     {
         let mut head = String::<512>::new();
         let mut ok = write!(
             head,
-            "GET /v1/voice?mode={mode}&speak={speak_flag} HTTP/1.1\r\n\
+            "GET /v1/voice?mode={mode}&speak={speak_flag}&voice={voice_model} HTTP/1.1\r\n\
              Host: {host}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\

@@ -81,7 +81,7 @@ OPTIONS:
   --time <HH:MM[:SS]>     Pin clock time (deterministic screenshots)
   --aod                   Enable Always-On Display preview
   --launcher-page <n>     Initial launcher page index (default: 0)
-  --settings-page <n>     Initial settings page index 0..5 (default: 0)
+  --settings-page <n>     Initial settings page index 0..6 (default: 0)
   --story-page <n>        Initial story page index 0..3 (default: 0)
   --screenshot <out.png>  Render headlessly to PNG (no GUI window) and exit 0
   -h, --help              Show this help message
@@ -834,6 +834,7 @@ fn populate_mock_state(ui: &WatchShell, opts: &CliOpts, utc_offset_secs: i64) ->
     ui.set_settings_page(opts.settings_page);
     ui.set_net_view(0);
     ui.set_touch_sound_on(true);
+    ui.set_tts_voice(0);
     ui.set_mesh_enabled(true);
     ui.set_wifi_intent(true);
     ui.set_node_id(42);
@@ -1391,6 +1392,18 @@ fn wire_callbacks(ui: &WatchShell, models: &MockModels, toast_timer: &Rc<Timer>)
     {
         let w = ui.as_weak();
         let t = toast_timer.clone();
+        ui.on_tts_voice_changed(move |v| {
+            if let Some(u) = w.upgrade() {
+                u.set_tts_voice(v);
+                const NAMES: [&str; 6] = ["Thalia", "Apollo", "Helena", "Orion", "Pandora", "Draco"];
+                let name = NAMES.get(v as usize).copied().unwrap_or("Thalia");
+                show_toast(&u, &format!("Voice: {name}"), &t);
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        let t = toast_timer.clone();
         ui.on_settings_ota_tap(move || {
             if let Some(u) = w.upgrade() {
                 u.set_ota_status("checking...".into());
@@ -1672,7 +1685,7 @@ fn wire_callbacks(ui: &WatchShell, models: &MockModels, toast_timer: &Rc<Timer>)
                         let pc = u.get_launcher_page_count().max(1);
                         u.set_launcher_page((u.get_launcher_page() + pc - 1) % pc);
                     } else if u.get_settings_open() {
-                        u.set_settings_page((u.get_settings_page() + 5) % 6);
+                        u.set_settings_page((u.get_settings_page() + 6) % 7);
                     } else if u.get_story_open() {
                         u.set_story_page((u.get_story_page() + 3) % 4);
                     } else {
@@ -1685,7 +1698,7 @@ fn wire_callbacks(ui: &WatchShell, models: &MockModels, toast_timer: &Rc<Timer>)
                         let pc = u.get_launcher_page_count().max(1);
                         u.set_launcher_page((u.get_launcher_page() + 1) % pc);
                     } else if u.get_settings_open() {
-                        u.set_settings_page((u.get_settings_page() + 1) % 6);
+                        u.set_settings_page((u.get_settings_page() + 1) % 7);
                     } else if u.get_story_open() {
                         u.set_story_page((u.get_story_page() + 1) % 4);
                     } else {
@@ -1698,7 +1711,7 @@ fn wire_callbacks(ui: &WatchShell, models: &MockModels, toast_timer: &Rc<Timer>)
                         let pc = u.get_launcher_page_count().max(1);
                         u.set_launcher_page((u.get_launcher_page() + pc - 1) % pc);
                     } else if u.get_settings_open() {
-                        u.set_settings_page((u.get_settings_page() + 5) % 6);
+                        u.set_settings_page((u.get_settings_page() + 6) % 7);
                     }
                     EventResult::PreventDefault
                 }
@@ -1707,7 +1720,7 @@ fn wire_callbacks(ui: &WatchShell, models: &MockModels, toast_timer: &Rc<Timer>)
                         let pc = u.get_launcher_page_count().max(1);
                         u.set_launcher_page((u.get_launcher_page() + 1) % pc);
                     } else if u.get_settings_open() {
-                        u.set_settings_page((u.get_settings_page() + 1) % 6);
+                        u.set_settings_page((u.get_settings_page() + 1) % 7);
                     }
                     EventResult::PreventDefault
                 }

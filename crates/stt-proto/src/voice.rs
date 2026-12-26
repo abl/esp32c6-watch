@@ -14,6 +14,76 @@ use heapless::String;
 
 use crate::{Error, MAX_HEAD};
 
+/// Selectable Deepgram Aura-2 English voices for Ask TTS replies.
+///
+/// Stored as a single `u8` in `WatchConfig` (v8). Unknown values fall back to
+/// [`TtsVoice::Thalia`] (`aura-2-thalia-en`, the server default), so an older
+/// or corrupt config byte never breaks speech synthesis.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum TtsVoice {
+    /// Clear, energetic American English (female) — default.
+    #[default]
+    Thalia = 0,
+    /// Confident, casual American English (male).
+    Apollo = 1,
+    /// Warm, friendly American English (female).
+    Helena = 2,
+    /// Deep, calm American English (male).
+    Orion = 3,
+    /// Clear British English (female).
+    Pandora = 4,
+    /// Deep British English (male).
+    Draco = 5,
+}
+
+impl TtsVoice {
+    /// Total number of voices in the picker (indices `0..COUNT`).
+    pub const COUNT: usize = 6;
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a persisted byte or UI index; out-of-range values fall back to
+    /// [`TtsVoice::Thalia`].
+    pub const fn from_u8(b: u8) -> Self {
+        match b {
+            1 => Self::Apollo,
+            2 => Self::Helena,
+            3 => Self::Orion,
+            4 => Self::Pandora,
+            5 => Self::Draco,
+            _ => Self::Thalia,
+        }
+    }
+
+    /// Deepgram Aura-2 model identifier passed to `/v1/voice?voice=...` and
+    /// `/v1/speak?model=...`.
+    pub const fn model(self) -> &'static str {
+        match self {
+            Self::Thalia => "aura-2-thalia-en",
+            Self::Apollo => "aura-2-apollo-en",
+            Self::Helena => "aura-2-helena-en",
+            Self::Orion => "aura-2-orion-en",
+            Self::Pandora => "aura-2-pandora-en",
+            Self::Draco => "aura-2-draco-en",
+        }
+    }
+
+    /// Display name for the Settings VOICE tile.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Thalia => "Thalia",
+            Self::Apollo => "Apollo",
+            Self::Helena => "Helena",
+            Self::Orion => "Orion",
+            Self::Pandora => "Pandora",
+            Self::Draco => "Draco",
+        }
+    }
+}
+
 /// Events produced by [`Reader::feed`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event<'a> {
@@ -394,5 +464,29 @@ mod tests {
         assert_eq!(r.feed(b"HTTP/1.1 401 Unauthorized\r\n", |_| {}), Err(Error::Status(401)));
         let mut r2 = Reader::<64, 64, 64>::new();
         assert_eq!(r2.feed(&[HEAD, &[0x82, 0x84]].concat(), |_| {}), Err(Error::Protocol));
+    }
+
+    #[test]
+    fn tts_voice_roundtrips_and_matches_server_regex() {
+        assert_eq!(TtsVoice::default(), TtsVoice::Thalia);
+        assert_eq!(TtsVoice::Thalia.model(), "aura-2-thalia-en");
+        let mut models = std::vec::Vec::new();
+        for idx in 0..TtsVoice::COUNT {
+            let v = TtsVoice::from_u8(idx as u8);
+            assert_eq!(v.as_u8(), idx as u8);
+            let m = v.model();
+            assert!((2..=48).contains(&m.len()), "model length: {m}");
+            assert!(
+                m.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "invalid model chars: {m}"
+            );
+            assert!(!m.starts_with('-'));
+            assert!(!v.name().is_empty());
+            assert!(!models.contains(&m), "duplicate model: {m}");
+            models.push(m);
+        }
+        // Unknown / corrupt values fall back safely to Thalia.
+        assert_eq!(TtsVoice::from_u8(TtsVoice::COUNT as u8), TtsVoice::Thalia);
+        assert_eq!(TtsVoice::from_u8(255), TtsVoice::Thalia);
     }
 }

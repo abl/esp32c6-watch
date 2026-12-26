@@ -49,7 +49,7 @@ tools/sim/run.sh -- --aod --time 09:41 --screenshot /tmp/sim-aod.png
 | `--time <HH:MM[:SS]>` | Pin clock time for deterministic screenshots |
 | `--aod` | Always-On Display preview |
 | `--launcher-page <n>` | Initial launcher page index |
-| `--settings-page <0..5>` | Initial settings page index |
+| `--settings-page <0..6>` | Initial settings page index |
 | `--story-page <0..3>` | Initial story page index |
 | `--screenshot <out.png>` | Render headlessly to PNG and exit 0 |
 

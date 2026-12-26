@@ -7,6 +7,7 @@
 
 use embedded_storage::{ReadStorage, Storage};
 use esp_println::println;
+pub use stt_proto::voice::TtsVoice;
 
 /// Byte offset of the BACKUP record slot inside the `config` partition (64KB —
 /// the record itself is ~112B at the start). One flash sector (4KB) past the
@@ -72,6 +73,14 @@ const REC_LEN_V6: usize = 6 + 1 + 1 + 1 + 32 + 1 + 64 + 1 + 1 + 1 + 1 + 1 + 1 + 
 /// makes a watch start talking on its own; the first save rewrites v7 in place.
 const MAGIC_V7: [u8; 6] = *b"SWCFG7";
 const REC_LEN_V7: usize = REC_LEN_V6 + 1;
+
+/// v8 record (voice picker): v7 + a TTS VOICE index byte at offset 117, before
+/// the checksum.
+///   117: [`TtsVoice`] as u8 — 0 Thalia (default) .. 5 Draco
+/// Older v1..v7 records still load with [`TtsVoice::Thalia`]; the first save
+/// rewrites v8 in place.
+const MAGIC_V8: [u8; 6] = *b"SWCFG8";
+const REC_LEN_V8: usize = REC_LEN_V7 + 1;
 
 /// Volume byte (offset 111, v6): step level is the low nibble; bit 4 is mute.
 const VOL_LEVEL_MASK: u8 = 0x0F;
@@ -211,6 +220,8 @@ pub struct WatchConfig {
     pub pwron_long: ButtonAction,
     /// Read notifications aloud (#read-aloud, v7). Defaults to on-demand.
     pub speak: SpeakMode,
+    /// Deepgram Aura-2 voice for Ask TTS replies (v8). Defaults to Thalia.
+    pub tts_voice: TtsVoice,
 }
 
 impl Default for WatchConfig {
@@ -241,6 +252,7 @@ impl Default for WatchConfig {
             pwron_long: ButtonAction::PowerMenu,
             // On-demand, not Auto — see SpeakMode's docs for why.
             speak: SpeakMode::OnDemand,
+            tts_voice: TtsVoice::Thalia,
         }
     }
 }
@@ -301,25 +313,28 @@ pub fn load(flash: &mut impl ReadStorage, offset: u32) -> Option<WatchConfig> {
 }
 
 fn load_slot(flash: &mut impl ReadStorage, offset: u32) -> Option<WatchConfig> {
-    let mut buf = [0u8; REC_LEN_V7];
+    let mut buf = [0u8; REC_LEN_V8];
     flash.read(offset, &mut buf).ok()?;
     // v2plus = has default_page + units (v2+); v3plus = also the theme byte;
     // v4plus = also the radios flags byte; v5plus = also the mic-gain byte;
-    // v6plus = also the volume + button-map bytes; v7 = also the speak byte.
-    let (rec_len, v2plus, v3plus, v4plus, v5plus, v6plus, v7) = if buf[..6] == MAGIC_V7 {
-        (REC_LEN_V7, true, true, true, true, true, true)
+    // v6plus = also the volume + button-map bytes; v7plus = also the speak byte;
+    // v8 = also the tts_voice byte.
+    let (rec_len, v2plus, v3plus, v4plus, v5plus, v6plus, v7plus, v8) = if buf[..6] == MAGIC_V8 {
+        (REC_LEN_V8, true, true, true, true, true, true, true)
+    } else if buf[..6] == MAGIC_V7 {
+        (REC_LEN_V7, true, true, true, true, true, true, false)
     } else if buf[..6] == MAGIC_V6 {
-        (REC_LEN_V6, true, true, true, true, true, false)
+        (REC_LEN_V6, true, true, true, true, true, false, false)
     } else if buf[..6] == MAGIC_V5 {
-        (REC_LEN_V5, true, true, true, true, false, false)
+        (REC_LEN_V5, true, true, true, true, false, false, false)
     } else if buf[..6] == MAGIC_V4 {
-        (REC_LEN_V4, true, true, true, false, false, false)
+        (REC_LEN_V4, true, true, true, false, false, false, false)
     } else if buf[..6] == MAGIC_V3 {
-        (REC_LEN_V3, true, true, false, false, false, false)
+        (REC_LEN_V3, true, true, false, false, false, false, false)
     } else if buf[..6] == MAGIC_V2 {
-        (REC_LEN_V2, true, false, false, false, false, false)
+        (REC_LEN_V2, true, false, false, false, false, false, false)
     } else if buf[..6] == MAGIC_V1 {
-        (REC_LEN_V1, false, false, false, false, false, false)
+        (REC_LEN_V1, false, false, false, false, false, false, false)
     } else {
         return None;
     };
@@ -395,7 +410,9 @@ fn load_slot(flash: &mut impl ReadStorage, offset: u32) -> Option<WatchConfig> {
     };
     // v7: read-aloud mode. Pre-v7 records take the default (on-demand) so an
     // OTA can never turn a quiet watch into a talking one.
-    let speak = if v7 { SpeakMode::from_u8(buf[116]) } else { defaults.speak };
+    let speak = if v7plus { SpeakMode::from_u8(buf[116]) } else { defaults.speak };
+    // v8: Ask TTS voice index. Pre-v8 records default to Thalia.
+    let tts_voice = if v8 { TtsVoice::from_u8(buf[117]) } else { defaults.tts_voice };
     Some(WatchConfig {
         node_id,
         brightness,
@@ -417,6 +434,7 @@ fn load_slot(flash: &mut impl ReadStorage, offset: u32) -> Option<WatchConfig> {
         pwron_short,
         pwron_long,
         speak,
+        tts_voice,
     })
 }
 
@@ -435,8 +453,8 @@ pub fn save(flash: &mut impl Storage, offset: u32, cfg: &WatchConfig) -> Result<
 }
 
 fn save_slot(flash: &mut impl Storage, offset: u32, cfg: &WatchConfig) -> Result<(), ()> {
-    let mut buf = [0u8; REC_LEN_V7];
-    buf[..6].copy_from_slice(&MAGIC_V7);
+    let mut buf = [0u8; REC_LEN_V8];
+    buf[..6].copy_from_slice(&MAGIC_V8);
     buf[6] = cfg.node_id;
     buf[7] = cfg.brightness;
     let sb = cfg.ssid.as_bytes();
@@ -467,8 +485,10 @@ fn save_slot(flash: &mut impl Storage, offset: u32, cfg: &WatchConfig) -> Result
     buf[115] = cfg.pwron_long.as_u8();
     // Read-aloud mode (offset 116, v7).
     buf[116] = cfg.speak.as_u8();
-    let sum = checksum(&buf[..REC_LEN_V7 - 2]);
-    buf[REC_LEN_V7 - 2..].copy_from_slice(&sum.to_le_bytes());
+    // Ask TTS voice index (offset 117, v8).
+    buf[117] = cfg.tts_voice.as_u8();
+    let sum = checksum(&buf[..REC_LEN_V8 - 2]);
+    buf[REC_LEN_V8 - 2..].copy_from_slice(&sum.to_le_bytes());
     flash.write(offset, &buf).map_err(|_| ())
 }
 

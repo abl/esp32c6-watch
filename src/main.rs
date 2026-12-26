@@ -1180,10 +1180,10 @@ async fn main(_spawner: Spawner) -> ! {
     }
     #[cfg(all(feature = "board-waveshare-c6", not(feature = "story")))]
         esp_alloc::heap_allocator!(size: 186 * 1024);
-    // 1 KB less with `story`: with HTTPS its static RAM put the debug build's stack
-    // gap 112 B under STACK_FLOOR.
+    // 2 KB less with `story`: with HTTPS + timers its static RAM put the debug
+    // build's stack gap below STACK_FLOOR.
     #[cfg(all(feature = "board-waveshare-c6", feature = "story"))]
-        esp_alloc::heap_allocator!(size: 185 * 1024);
+        esp_alloc::heap_allocator!(size: 184 * 1024);
     // C5 FIRST-LINK PLACEHOLDER, not a budget. The C6's 186 KB is a MEASURED
     // C6 number (the #65/#75 bracket); inheriting it on the C5 fails to even
     // LINK — the C5 has less HP SRAM and the first link attempt came up
@@ -2736,7 +2736,7 @@ async fn main(_spawner: Spawner) -> ! {
     );
     // Button map (#59): BOOT/PWRON × short/long → action. Restored like the
     // radio toggles; each hub cycle re-persists.
-    use crate::peripherals::config::ButtonAction;
+    use crate::peripherals::config::{ButtonAction, TtsVoice};
     #[cfg(feature = "tts")]
     use crate::peripherals::config::SpeakMode;
     let mut boot_short = watch_cfg.boot_short;
@@ -2828,6 +2828,7 @@ async fn main(_spawner: Spawner) -> ! {
     // Boot pushes for the hub's static-ish rows (also re-pushed on scene resume).
     shell.set_node_id(node_id as i32);
     shell.set_touch_sound(touch_sound);
+    shell.set_tts_voice(watch_cfg.tts_voice.as_u8() as i32);
     shell.set_mesh_enabled(mesh_enabled);
     shell.set_wifi_intent(!watch_cfg.wifi_off);
     shell.set_net_current(watch_cfg.ssid.as_str());
@@ -5271,6 +5272,7 @@ async fn main(_spawner: Spawner) -> ! {
                     // them all to component defaults.
                     shell.set_node_id(node_id as i32);
                     shell.set_touch_sound(touch_sound);
+                    shell.set_tts_voice(watch_cfg.tts_voice.as_u8() as i32);
                     shell.set_mesh_enabled(mesh_enabled);
                     shell.set_wifi_intent(!watch_cfg.wifi_off);
                     shell.set_net_current(watch_cfg.ssid.as_str());
@@ -6271,6 +6273,7 @@ async fn main(_spawner: Spawner) -> ! {
                                 min_chunks,
                                 ask_mode,
                                 want_speak,
+                                watch_cfg.tts_voice,
                                 ask_sched.as_str(),
                             ),
                         ) {
@@ -6572,6 +6575,7 @@ async fn main(_spawner: Spawner) -> ! {
                                     let speech = ask::speak(
                                         stack,
                                         &answer,
+                                        watch_cfg.tts_voice,
                                         &mut amp_en,
                                         &mut audio_codec,
                                         &mut tapped,
@@ -7372,6 +7376,15 @@ async fn main(_spawner: Spawner) -> ! {
                         cfg_dirty_at = Some(now);
                     }
                 }
+                // VOICE page: selected Ask TTS voice index (0..5) + persist.
+                if let Some(idx) = shell.req.tts_voice.take() {
+                    let next = TtsVoice::from_u8(idx.clamp(0, 255) as u8);
+                    shell.set_tts_voice(next.as_u8() as i32);
+                    if watch_cfg.tts_voice != next {
+                        watch_cfg.tts_voice = next;
+                        cfg_dirty_at = Some(now);
+                    }
+                }
                 // === Volume + buttons hub drains (#59) ===
                 // SOUND-page steppers / mute route through the SAME pending
                 // action path as the hardware buttons, so apply+persist+overlay
@@ -8030,6 +8043,7 @@ async fn main(_spawner: Spawner) -> ! {
                         shell.set_net_status(net_status);
                         shell.set_net_current(watch_cfg.ssid.as_str());
                         shell.set_touch_sound(touch_sound);
+                        shell.set_tts_voice(watch_cfg.tts_voice.as_u8() as i32);
                         shell.set_mesh_enabled(mesh_enabled);
                         shell.set_wifi_intent(!watch_cfg.wifi_off);
                         shell.set_ota_status(ota_status_text);

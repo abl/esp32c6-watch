@@ -238,12 +238,14 @@ export component SettingsHub {
     // NETWORK sub-view (RUST-OWNED): 0 hub pages · 1 picker · 2 keyboard.
     in property <int> net-view: 0;
 
-    // --- SOUND: section dropped, API retained (see the header) ---
+    // --- SOUND / VOICE: sections dropped on audio-less CYD, API retained ---
     in property <bool> touch-sound;
+    in-out property <int> tts-voice: 0;
     in property <int> gain-db: 0;
     in property <int> volume-level: 11; // 0..15
     in property <bool> volume-muted: false;
     callback toggle-touch-sound();
+    callback tts-voice-changed(int);
     callback gain-down();
     callback gain-up();
     callback vol-down();

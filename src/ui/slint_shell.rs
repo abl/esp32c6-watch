@@ -117,9 +117,9 @@ use crate::board::ui::{
 };
 
 /// Settings-hub section pages (ui/slint/settings.slint `titles` order).
-pub const SETTINGS_PAGE_COUNT: i32 = 6;
+pub const SETTINGS_PAGE_COUNT: i32 = 7;
 /// The DISPLAY page's index — the one hosting the hub's brightness slider.
-const HUB_PAGE_DISPLAY: i32 = 1;
+const HUB_PAGE_DISPLAY: i32 = 2;
 /// y-band of the Settings hub's brightness slider (settings.slint DISPLAY
 /// page: slider at absolute y 180..220). The band is that geometry PLUS
 /// deliberate finger slop — 10 px above, 20 px below (thumbs drift downward
@@ -246,6 +246,8 @@ pub struct ShellRequests {
     pub theme: Cell<Option<i32>>,
     /// Settings hub (v0.9.0): touch-sound toggle (flip + persist).
     pub touch_sound_toggle: Cell<bool>,
+    /// Settings hub (VOICE page): selected Ask TTS voice index (0..5).
+    pub tts_voice: Cell<Option<i32>>,
     /// Settings hub: UPDATE FIRMWARE tap (the old fb Settings OTA request).
     pub settings_ota: Cell<bool>,
     /// NETWORK flow: trigger a scan (choose-network + rescan share it); the
@@ -1945,6 +1947,12 @@ impl ShellUi {
         ui.set_touch_sound_on(on);
     }
 
+    /// Persisted Ask TTS voice index (0..5) shown on the VOICE page.
+    pub fn set_tts_voice(&self, voice: i32) {
+        let Some(ui) = self.ui.as_ref() else { return; };
+        ui.set_tts_voice(voice);
+    }
+
     /// Mesh TOGGLE state for the RADIOS page (distinct from the chrome dot,
     /// which lights on live peer count).
     pub fn set_mesh_enabled(&self, on: bool) {
@@ -2801,6 +2809,9 @@ fn build_scene(
         // Settings hub (v0.9.0): toggles + OTA + the WiFi scan/creds flow.
         let r = req.clone();
         ui.on_touch_sound_tap(move || r.touch_sound_toggle.set(true));
+
+        let r = req.clone();
+        ui.on_tts_voice_changed(move |v| r.tts_voice.set(Some(v)));
 
         let r = req.clone();
         ui.on_settings_ota_tap(move || r.settings_ota.set(true));

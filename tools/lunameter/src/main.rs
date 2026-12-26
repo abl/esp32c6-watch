@@ -244,18 +244,18 @@ fn main() {
     ui.set_volume_level(11);
     ui.set_mic_gain_db(0);
     ui.set_settings_open(true);
-    for p in 0..6 {
+    for p in 0..7 {
         ui.set_settings_page(p);
         frame(&format!("settings(page{p})"), &mut sink);
     }
-    // page 5 worst case: the longest ButtonAction label on all four slots
+    // page 6 worst case: the longest ButtonAction label on all four slots
     // (config.rs: "Power menu" / "Read aloud" are the 10-char maxima).
-    ui.set_settings_page(5);
+    ui.set_settings_page(6);
     ui.set_boot_short_action("Power menu".into());
     ui.set_boot_long_action("Read aloud".into());
     ui.set_pwron_short_action("Power menu".into());
     ui.set_pwron_long_action("Read aloud".into());
-    frame("settings(page5-worst)", &mut sink);
+    frame("settings(page6-worst)", &mut sink);
     // page 0 worst case: MUTED readout (5 glyphs, not 2) + max gain (+18 dB)
     ui.set_settings_page(0);
     ui.set_volume_muted(true);
@@ -270,7 +270,7 @@ fn main() {
         ("Hein-Family", 2, true), ("XFINITY-2G4", 2, true), ("SpectrumSetup-9f", 1, true),
     ].iter().map(|(s,b,sec)| WifiNet { ssid: (*s).into(), bars: *b, secured: *sec }).collect();
     ui.set_wifi_nets(slint::ModelRc::from(Rc::new(slint::VecModel::from(nets))));
-    ui.set_settings_page(3);
+    ui.set_settings_page(4);
     ui.set_net_view(1);
     frame("settings(net-picker)", &mut sink);
     ui.set_kb_title("PASSWORD".into());
@@ -420,8 +420,8 @@ fn main() {
     ui.set_toast_text("No WiFi credentials \u{2014} set in Settings".into());
     frame("watchface(+toast31)", &mut sink);
     ui.set_settings_open(true);
-    ui.set_settings_page(2);
-    frame("settings(page2,+toast31)", &mut sink);
+    ui.set_settings_page(3);
+    frame("settings(page3,+toast31)", &mut sink);
     ui.set_settings_open(false);
     ui.set_toast_text("".into());
     ui.set_story_open(true);

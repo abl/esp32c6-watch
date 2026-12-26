@@ -321,6 +321,7 @@ export component WatchShell inherits Window {
     in-out property <int> settings-page: 0;
     in property <int> net-view: 0;
     in property <bool> touch-sound-on: true;
+    in-out property <int> tts-voice: 0;
     in property <bool> mesh-enabled: false;
     in property <bool> wifi-intent: false;
     in property <int> node-id: 0;
@@ -421,6 +422,7 @@ export component WatchShell inherits Window {
     callback mic-gain-up();
     callback theme-changed(int);
     callback touch-sound-tap();
+    callback tts-voice-changed(int);
     callback settings-ota-tap();
     callback net-open();
     callback net-pick(int);
@@ -1060,6 +1062,7 @@ export component WatchShell inherits Window {
         page <=> root.settings-page;
         net-view: root.net-view;
         touch-sound: root.touch-sound-on;
+        tts-voice <=> root.tts-voice;
         gain-db: root.mic-gain-db;
         brightness <=> root.brightness;
         backlight-on: root.backlight-on;
@@ -1089,6 +1092,7 @@ export component WatchShell inherits Window {
         pwron-short-action: root.pwron-short-action;
         pwron-long-action: root.pwron-long-action;
         toggle-touch-sound => { root.touch-sound-tap(); }
+        tts-voice-changed(v) => { root.tts-voice-changed(v); }
         gain-down => { root.mic-gain-down(); }
         gain-up => { root.mic-gain-up(); }
         vol-down => { root.volume-down(); }

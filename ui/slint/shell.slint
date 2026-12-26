@@ -239,6 +239,7 @@ export component WatchShell inherits Window {
     in-out property <int> settings-page: 0;
     in property <int> net-view: 0;
     in property <bool> touch-sound-on: true;
+    in-out property <int> tts-voice: 0;
     in property <bool> mesh-enabled: false;
     in property <bool> wifi-intent: false;
     in property <int> node-id: 0;
@@ -363,6 +364,7 @@ export component WatchShell inherits Window {
     callback theme-changed(int);   // Theme picker → new scheme index (Rust persists)
     // Settings hub (v0.9.0): toggle + OTA + WiFi-flow intents, drained by the loop.
     callback touch-sound-tap();    // flip + persist the every-touch tick
+    callback tts-voice-changed(int); // VOICE-page tile → Ask TTS voice index (0..5)
     callback settings-ota-tap();   // UPDATE FIRMWARE (raises WiFi, queues OTA)
     callback net-open();           // choose-network / rescan → Rust scans, view 1
     callback net-pick(int);        // picker row index → password kb (or connect if open)
@@ -1111,6 +1113,7 @@ export component WatchShell inherits Window {
         page <=> root.settings-page;
         net-view: root.net-view;
         touch-sound: root.touch-sound-on;
+        tts-voice <=> root.tts-voice;
         gain-db: root.mic-gain-db;
         brightness <=> root.brightness;
         ble-on: root.ble-on;
@@ -1137,6 +1140,7 @@ export component WatchShell inherits Window {
         pwron-short-action: root.pwron-short-action;
         pwron-long-action: root.pwron-long-action;
         toggle-touch-sound => { root.touch-sound-tap(); }
+        tts-voice-changed(v) => { root.tts-voice-changed(v); }
         gain-down => { root.mic-gain-down(); }
         gain-up => { root.mic-gain-up(); }
         vol-down => { root.volume-down(); }
