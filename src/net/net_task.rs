@@ -707,6 +707,11 @@ struct St {
     no_lease_since: Option<Instant>,
     /// #108: probe the LAN once on the next ready edge.
     probe_pending: bool,
+    /// True while WiFi power-saving is forced off (`PowerSaveMode::None`) for low-latency
+    /// association/DHCP or an active `Hold::Voice` session.
+    ps_none: bool,
+    /// When the current association attempt began (for connect+DHCP latency logs).
+    connect_started: Option<Instant>,
     /// Last IPv4 published to retained `watch/<sigil>/debug/endpoint`.
     #[cfg(feature = "debug-console")]
     debug_ep_ip: Option<[u8; 4]>,
@@ -838,6 +843,8 @@ pub async fn net_task(
         assoc_ch: 0,
         no_lease_since: None,
         probe_pending: false,
+        ps_none: false,
+        connect_started: None,
         #[cfg(feature = "debug-console")]
         debug_ep_ip: None,
     };
@@ -972,6 +979,21 @@ pub async fn net_task(
             continue;
         }
         let ready_now = st.connected && stack.config_v4().is_some();
+        // Disable 802.11 DTIM sleep while associating/waiting for DHCP or while Ask/Message
+        // holds Voice so beacon intervals never add 100-300 ms per round trip.
+        if st.radio_started {
+            let want_ps_none = (st.holds & Hold::Voice.bit()) != 0 || (st.connected && !ready_now);
+            if want_ps_none != st.ps_none {
+                let mode = if want_ps_none {
+                    esp_radio::wifi::PowerSaveMode::None
+                } else {
+                    esp_radio::wifi::PowerSaveMode::Minimum
+                };
+                if controller.set_power_saving(mode).is_ok() {
+                    st.ps_none = want_ps_none;
+                }
+            }
+        }
         if !ready_now {
             st.was_ready = false;
             #[cfg(feature = "debug-console")]
@@ -1012,7 +1034,8 @@ pub async fn net_task(
                 st.was_ready = true;
                 if let Some(c) = stack.config_v4() {
                     let o = c.address.address().octets();
-                    println!("[WIFI] ready: ipv4 {}.{}.{}.{}", o[0], o[1], o[2], o[3]);
+                    let ms = st.connect_started.take().map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                    println!("[WIFI] ready: ipv4 {}.{}.{}.{} ({ms}ms)", o[0], o[1], o[2], o[3]);
                     #[cfg(feature = "debug-console")]
                     crate::debug_console::log_fmt(format_args!(
                         "[WIFI] ready: ipv4 {}.{}.{}.{}",
@@ -1023,7 +1046,8 @@ pub async fn net_task(
                 st.probe_pending = true;
             }
             // #108: one reachability probe per ready edge, ahead of OTA/burst (they would only fail).
-            if st.probe_pending {
+            // Defer while Voice is active so we don't contend with /v1/voice on the ready edge.
+            if st.probe_pending && (st.holds & Hold::Voice.bit()) == 0 {
                 st.probe_pending = false;
                 if probe_and_judge(&mut controller, &mut st, stack).await {
                     continue;
@@ -1108,7 +1132,7 @@ pub async fn net_task(
         }
 
         // --- Nothing to do: wait for a command / link event / poll tick ----
-        pending_cmd = idle_wait(&controller, &st).await;
+        pending_cmd = idle_wait(&controller, &st, stack, ready_now).await;
     }
 }
 
@@ -1255,10 +1279,7 @@ fn set_sta_config(
         cfg = cfg.with_channel(ch);
     }
     match controller.set_config(&esp_radio::wifi::Config::Station(cfg)) {
-        Ok(()) => {
-            let _ = controller.set_power_saving(esp_radio::wifi::PowerSaveMode::Minimum);
-            true
-        }
+        Ok(()) => true,
         Err(e) => {
             println!("[NET] set_config failed: {e:?}");
             false
@@ -1361,18 +1382,29 @@ async fn attempt_connect(
     // for the mesh. That only holds if the yield actually covers the whole
     // attempt, which is what this does.
     st.connecting = true;
+    st.connect_started = Some(Instant::now());
+    // Disable DTIM power-save before associating so auth + DHCP complete at full speed.
+    if controller.set_power_saving(esp_radio::wifi::PowerSaveMode::None).is_ok() {
+        st.ps_none = true;
+    }
     publish(make_snap(st, stack));
 
     // An elected channel supersedes whatever we last hinted — the fleet's
-    // agreement outranks this node's local opinion. Not applied while we are in
-    // the deliberate driver-select fallback rung, or that rung could never run.
+    // agreement outranks this node's local opinion — ONLY when our own scan
+    // actually heard our SSID on that channel (or we have no known-good channel
+    // yet). Otherwise an off-SSID mesh default (like ch6 when our AP is on ch11)
+    // wastes 1-3 s scanning the wrong channel on every fresh Ask connect.
     if !st.force_ssid_only {
         match PREFER_CH.load(Ordering::Relaxed) {
             0 => {}
             ch if st.prefer_ch != Some(ch) => {
-                println!("[NET] elected ch{ch} is the new association preference");
-                st.prefer_ch = Some(ch);
-                st.hint_fails = 0;
+                let heard_on_ch = mesh_elect::ch_index(ch)
+                    .is_some_and(|i| SCAN_OBS.lock(|s| s.borrow()[i] != i8::MIN));
+                if heard_on_ch || st.prefer_ch.is_none() {
+                    println!("[NET] elected ch{ch} is the new association preference");
+                    st.prefer_ch = Some(ch);
+                    st.hint_fails = 0;
+                }
             }
             _ => {}
         }
@@ -1454,6 +1486,9 @@ async fn attempt_connect(
             }
             if let Some(ch) = landed_ch {
                 LANDED_CH.store(ch, Ordering::Relaxed);
+                // Remember the channel that actually worked so the next reconnect
+                // (e.g. opening Ask) immediately hints it without a full scan.
+                st.prefer_ch = Some(ch);
             }
             // #108: a landing on a quarantined BSSID is refused (twice, then accepted: the watch must
             // always be able to get online). The driver picks the AP, so this is the only way to say no.
@@ -1966,25 +2001,50 @@ async fn wait_cmd_or(d: Duration, job_waiting: bool) -> Option<NetCmd> {
 }
 
 /// Nothing actionable: park on the command queue, plus a link-loss wake while
-/// associated (1 s poll backstop) or a slow tick while an OTA waits on WiFi.
+/// associated (1 s poll backstop, or instant wake on `stack.wait_config_up()`
+/// while waiting for DHCP) or a slow tick while an OTA waits on WiFi.
 /// Fully idle (radio parked, no jobs) waits on commands alone — zero wakes.
-async fn idle_wait(controller: &WifiController<'static>, st: &St) -> Option<NetCmd> {
+async fn idle_wait(
+    controller: &WifiController<'static>,
+    st: &St,
+    stack: Stack<'static>,
+    ready_now: bool,
+) -> Option<NetCmd> {
     if st.connected {
-        match select3(
-            CMD_CH.receive(),
-            controller.wait_for_disconnect_async(),
-            Timer::after(Duration::from_secs(1)),
-        )
-        .await
-        {
-            Either3::First(cmd) => Some(cmd),
-            Either3::Second(_) => {
-                println!("[WIFI] link lost - will reconnect");
-                #[cfg(feature = "debug-console")]
-                crate::debug_console::log_line("[WIFI] link lost - will reconnect");
-                None
+        if !ready_now {
+            match select3(
+                CMD_CH.receive(),
+                controller.wait_for_disconnect_async(),
+                select(stack.wait_config_up(), Timer::after(Duration::from_secs(1))),
+            )
+            .await
+            {
+                Either3::First(cmd) => Some(cmd),
+                Either3::Second(_) => {
+                    println!("[WIFI] link lost - will reconnect");
+                    #[cfg(feature = "debug-console")]
+                    crate::debug_console::log_line("[WIFI] link lost - will reconnect");
+                    None
+                }
+                Either3::Third(_) => None,
             }
-            Either3::Third(()) => None,
+        } else {
+            match select3(
+                CMD_CH.receive(),
+                controller.wait_for_disconnect_async(),
+                Timer::after(Duration::from_secs(1)),
+            )
+            .await
+            {
+                Either3::First(cmd) => Some(cmd),
+                Either3::Second(_) => {
+                    println!("[WIFI] link lost - will reconnect");
+                    #[cfg(feature = "debug-console")]
+                    crate::debug_console::log_line("[WIFI] link lost - will reconnect");
+                    None
+                }
+                Either3::Third(()) => None,
+            }
         }
     } else {
         let tick = if st.job_waiting() {

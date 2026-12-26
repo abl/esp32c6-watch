@@ -7931,6 +7931,15 @@ async fn main(_spawner: Spawner) -> ! {
                         let note = false;
                         voice_answered = false;
                         message_online = true;
+                        // Kick off WiFi association immediately on Ask/Message launch
+                        // rather than waiting for the next main-loop tick after rendering.
+                        if !voice_hold_up
+                            && crate::net::net_task::send(crate::net::net_task::NetCmd::Raise(
+                                crate::net::net_task::Hold::Voice,
+                            ))
+                        {
+                            voice_hold_up = true;
+                        }
                         if target == AppState::Message && !mesh_enabled {
                             mesh_enabled = true;
                             let _ = crate::net::net_task::send(
