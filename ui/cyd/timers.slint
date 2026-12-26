@@ -93,8 +93,7 @@ export component TimersOverlay {
     // =========================================================================
     // VIEW A: ACTIVE TIMER
     // =========================================================================
-    Rectangle {
-        visible: root.show-timer-active;
+    if root.show-timer-active: Rectangle {
         x: 0px; y: 42px; width: parent.width; height: parent.height - 42px;
 
         // Slot tabs + "+ NEW"
@@ -160,8 +159,7 @@ export component TimersOverlay {
     // =========================================================================
     // VIEW B: NEW TIMER (PRESETS + CUSTOM)
     // =========================================================================
-    Rectangle {
-        visible: root.show-timer-picker;
+    if root.show-timer-picker: Rectangle {
         x: 0px; y: 42px; width: parent.width; height: parent.height - 42px;
 
         // 3x2 presets
@@ -186,8 +184,7 @@ export component TimersOverlay {
     // =========================================================================
     // VIEW C: ALARMS LIST (2 CARDS PER PAGE)
     // =========================================================================
-    Rectangle {
-        visible: root.show-alarm-list;
+    if root.show-alarm-list: Rectangle {
         x: 0px; y: 42px; width: parent.width; height: parent.height - 42px;
 
         Text {
@@ -251,8 +248,7 @@ export component TimersOverlay {
     // =========================================================================
     // VIEW D: ALARM EDITOR
     // =========================================================================
-    Rectangle {
-        visible: root.show-alarm-editor;
+    if root.show-alarm-editor: Rectangle {
         x: 0px; y: 38px; width: parent.width; height: parent.height - 38px;
 
         // Time readout + H/M steppers on top row

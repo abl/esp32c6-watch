@@ -112,8 +112,10 @@ export component TimersOverlay {
     // =========================================================================
     // VIEW A: ACTIVE TIMER COUNTDOWN
     // =========================================================================
-    Rectangle {
-        visible: root.show-timer-active;
+    // Conditional (`if`) rather than `visible:` so all four mutually exclusive
+    // views aren't constructed simultaneously into one ~30 KB stack frame under
+    // fat LTO (which overflowed the main stack into `.bss` at boot).
+    if root.show-timer-active: Rectangle {
         x: 0px; y: 80px; width: parent.width; height: parent.height - 80px;
 
         // Slot selector strip (shown when >1 timer exists, or to add another).
@@ -200,8 +202,7 @@ export component TimersOverlay {
     // =========================================================================
     // VIEW B: NEW TIMER (QUICK PRESETS + CUSTOM MINUTES STEPPER)
     // =========================================================================
-    Rectangle {
-        visible: root.show-timer-picker;
+    if root.show-timer-picker: Rectangle {
         x: 0px; y: 80px; width: parent.width; height: parent.height - 80px;
 
         Text {
@@ -276,8 +277,7 @@ export component TimersOverlay {
     // =========================================================================
     // VIEW C: ALARMS LIST (PAGINATED, 3 CARDS PER PAGE)
     // =========================================================================
-    Rectangle {
-        visible: root.show-alarm-list;
+    if root.show-alarm-list: Rectangle {
         x: 0px; y: 80px; width: parent.width; height: parent.height - 80px;
 
         Text {
@@ -355,8 +355,7 @@ export component TimersOverlay {
     // =========================================================================
     // VIEW D: ALARM EDITOR (TIME STEPPERS + WEEKDAY PICKER + SAVE/DELETE)
     // =========================================================================
-    Rectangle {
-        visible: root.show-alarm-editor;
+    if root.show-alarm-editor: Rectangle {
         x: 0px; y: 74px; width: parent.width; height: parent.height - 74px;
 
         // Time preview hero

@@ -17,9 +17,10 @@ use esp_println::println;
 /// of history, never the whole config.
 const BACKUP_SLOT: u32 = 0x1000;
 /// Dual-slot flash offsets for persisted alarms (`SWALM1`, inside the 64 KB
-/// `config` partition, independent 4 KB erase sectors past the config slots).
-const ALARMS_PRIMARY_SLOT: u32 = 0x2000;
-const ALARMS_BACKUP_SLOT: u32 = 0x3000;
+/// `config` partition, independent 4 KB erase sectors past the config slots
+/// (`0x0000`/`0x1000`) and the cloud WiFi list (`0x2000`, `net/wifi_list.rs`)).
+const ALARMS_PRIMARY_SLOT: u32 = 0x4000;
+const ALARMS_BACKUP_SLOT: u32 = 0x5000;
 
 /// v1 record: node id, brightness, WiFi creds.
 const MAGIC_V1: [u8; 6] = *b"SWCFG1";
@@ -471,8 +472,8 @@ fn save_slot(flash: &mut impl Storage, offset: u32, cfg: &WatchConfig) -> Result
     flash.write(offset, &buf).map_err(|_| ())
 }
 
-/// Load persisted alarms from the `config` partition (primary sector `0x2000`,
-/// fallback mirror `0x3000`) into `engine`. Returns `true` if a valid record
+/// Load persisted alarms from the `config` partition (primary sector `0x4000`,
+/// fallback mirror `0x5000`) into `engine`. Returns `true` if a valid record
 /// was found and decoded.
 pub fn load_alarms(
     flash: &mut impl ReadStorage,
@@ -494,7 +495,7 @@ pub fn load_alarms(
     false
 }
 
-/// Save alarms to both dual-slot sectors (`0x2000` primary, `0x3000` backup)
+/// Save alarms to both dual-slot sectors (`0x4000` primary, `0x5000` backup)
 /// inside the `config` partition.
 pub fn save_alarms(
     flash: &mut impl Storage,
