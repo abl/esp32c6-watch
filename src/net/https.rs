@@ -23,7 +23,7 @@ use core::ptr::NonNull;
 use embassy_net::Stack;
 use embassy_time::{with_timeout, Duration, Instant};
 use esp_println::println;
-use https_proto::{write_head, HeadError, ParseError, Parser, Step};
+use https_proto::{write_head, write_head_keep_alive, HeadError, ParseError, Parser, Step};
 
 use crate::net::tls::{self, Host, TlsConn, TlsError};
 use crate::net::tls_mem;
@@ -118,9 +118,44 @@ pub async fn request(
     let head_len = write_head(&fields, &mut head).map_err(HttpsError::Request)?;
 
     let mut conn = tls::connect(stack, req.host).await?;
-    let result = exchange(&mut conn, req, &head[..head_len], &mut sink).await;
+    let result = exchange(&mut conn, req, &head[..head_len], &mut sink)
+        .await
+        .map(|(resp, _)| resp);
     conn.close().await;
     result
+}
+
+/// Sends `req` on an already-open [`TlsConn`], optionally requesting
+/// `Connection: keep-alive`.
+///
+/// Returns `(Response, reusable)`. When `reusable` is `true`, the response was
+/// explicitly delimited (`Content-Length`, `chunked`, or `204`/`304`) with no
+/// leftover unread bytes, so the caller may issue another request on `conn`
+/// with zero TCP/TLS handshake overhead.
+pub async fn request_on(
+    conn: &mut TlsConn<'_>,
+    req: &Request<'_>,
+    keep_alive: bool,
+    mut sink: impl FnMut(u16, &[u8]),
+) -> Result<(Response, bool), HttpsError> {
+    let host = req.host.name().ok_or(TlsError::NotConfigured)?;
+    let mut head = buffer(HEAD_LEN)?;
+    let fields = https_proto::Request {
+        method: req.method,
+        host,
+        path: req.path,
+        headers: req.headers,
+        body_len: req.body.map(<[u8]>::len),
+    };
+    let head_len = if keep_alive {
+        write_head_keep_alive(&fields, &mut head)
+    } else {
+        write_head(&fields, &mut head)
+    }
+    .map_err(HttpsError::Request)?;
+
+    let (resp, explicit_end) = exchange(conn, req, &head[..head_len], &mut sink).await?;
+    Ok((resp, keep_alive && explicit_end))
 }
 
 async fn exchange(
@@ -128,7 +163,7 @@ async fn exchange(
     req: &Request<'_>,
     head: &[u8],
     sink: &mut impl FnMut(u16, &[u8]),
-) -> Result<Response, HttpsError> {
+) -> Result<(Response, bool), HttpsError> {
     let mut buf = buffer(READ_LEN)?;
     conn.write(head).await?;
     if let Some(body) = req.body {
@@ -144,7 +179,7 @@ async fn exchange(
         if n == 0 {
             // Ended properly, but was that the end of the response as well?
             parser.finish()?;
-            return Ok(response);
+            return Ok((response, false));
         }
         if core::mem::take(&mut waiting) {
             response.first_byte_ms = sent.elapsed().as_millis() as u32;
@@ -166,7 +201,8 @@ async fn exchange(
                     sink(response.status, part);
                     response.body_len += part.len();
                 }
-                Step::Done => return Ok(response),
+                // Reusable only when no trailing bytes were left unconsumed.
+                Step::Done => return Ok((response, input.is_empty())),
             }
         }
     }
@@ -224,6 +260,11 @@ pub(super) const fn has_key() -> bool {
     !KEY.is_empty()
 }
 
+/// Raw bearer key for the consolidated `watch-agent` host.
+pub(super) const fn key() -> &'static str {
+    KEY
+}
+
 /// More than any list of models needs.
 const PROOF_MAX_BODY: usize = 256 * 1024;
 /// Bounds how long the request can keep `net_task` from its other work.
@@ -256,9 +297,10 @@ pub async fn proof(stack: Stack<'static>) {
     let total_ms = start.elapsed().as_millis();
     match result {
         Ok(r) => println!(
-            "[HTTPS] status={} body={} B {} dns={} tcp={} handshake={} first_byte={} total={total_ms} ms, block_spare={} B",
+            "[HTTPS] status={} body={} B {} {} dns={} tcp={} handshake={} first_byte={} total={total_ms} ms, block_spare={} B",
             r.status,
             r.body_len,
+            if r.tls.tls13 { "tls1.3" } else { "tls1.2" },
             if r.tls.resumed { "resumed" } else { "full" },
             r.tls.dns_ms,
             r.tls.tcp_ms,

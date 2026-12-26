@@ -14,7 +14,7 @@ export default defineConfig({
   worker: {
     name: "watch-agent",
     entrypoint: "./src/index.js",
-    compatibilityDate: "2026-12-01",
+    compatibilityDate: "2026-12-25",
     compatibilityFlags: ["enable_ctx_exports"],
     workersDev: false,
     previewUrls: false,
@@ -25,7 +25,9 @@ export default defineConfig({
       RealmMonitor: exports.durableObject({ storage: "sqlite" }),
     },
     env: {
+      STORE: bindings.durableObject({ worker: "watch-wifi-list", exportName: "WifiStore" }),
       FLEET: bindings.durableObject({ worker: "watch-wifi-list", exportName: "FleetStore" }),
+      OTA_BUCKET: bindings.r2({ name: "watch-ota" }),
     },
     triggers: [triggers.scheduled({ schedule: "*/2 * * * *" })],
     observability: {

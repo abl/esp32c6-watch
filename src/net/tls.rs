@@ -46,7 +46,7 @@ use mbedtls_rs::io::{ErrorType, Read, Write};
 use mbedtls_rs::sys::{self, hook};
 use mbedtls_rs::{
     Certificate, ClientSessionConfig, SavedSession, Session, SessionConfig, SessionError, Tls,
-    TlsGroup, TlsVersion,
+    TlsGroup, TlsSigAlg, TlsVersion, X509,
 };
 use mbedtls_rs_sys_esp::EspAccel;
 use static_cell::StaticCell;
@@ -72,6 +72,8 @@ const TX_LEN: usize = 2048;
 const TX_AUDIO: usize = 6144;
 /// For [`connect_to_download`]: the same memory, but most of it for receiving.
 const RX_DOWNLOAD: usize = RX_LEN + TX_AUDIO - TX_LEN;
+/// For [`connect_for_voice`]: full-duplex audio (mic PCM up, mu-law down).
+const RX_VOICE: usize = RX_LEN + 2048;
 
 /// What must stay free for the UI beside a new connection. Opening a screen took
 /// up to 24 KB of it on the watch, mostly from the main pool.
@@ -158,6 +160,11 @@ const WIFI_LIST_HOST_C: &CStr = match CStr::from_bytes_with_nul(&with_nul::<{ WI
     Err(_) => panic!("WIFI_LIST_HOST contains a NUL"),
 };
 
+/// Whether `LLM_HOST` points at our Cloudflare Worker (`LLM_HOST_ROOT="cloudflare"`).
+pub(super) const fn is_cloudflare_gateway() -> bool {
+    LLM_HOST_CLOUDFLARE
+}
+
 /// The servers this firmware talks to. A closed list, so that no code can send an
 /// API key to a server of someone else's choosing.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -169,6 +176,19 @@ pub enum Host {
     /// The WiFi list, `WIFI_LIST_HOST` at build time (`cloud/wifi-list`).
     WifiList,
 }
+
+/// Cloudflare RSA CA bundle: GTS WR1 intermediate (RSA-2048, valid until
+/// 2029-02-20) plus self-signed GTS Root R1 (RSA-4096, valid until 2036-06-22).
+/// Paired with RSA-only `signature_algorithms` and P-256 ECDHE, Cloudflare
+/// negotiates TLS 1.3 (1-RTT) with its RSA-2048 leaf signed by WR1 — 100%
+/// hardware-accelerated on ESP32-C6 (Op2048 RSA + P-256 ECC), with GTS Root R1
+/// providing automatic fallback if Cloudflare ever rotates WR1.
+const CLOUDFLARE_RSA_CA_BUNDLE: &CStr = match CStr::from_bytes_with_nul(
+    concat!(include_str!("certs/cloudflare_rsa_bundle.pem"), "\0").as_bytes(),
+) {
+    Ok(pem) => pem,
+    Err(_) => panic!("cloudflare_rsa_bundle.pem contains an interior NUL"),
+};
 
 impl Host {
     /// The host name, unless this build has none.
@@ -186,38 +206,39 @@ impl Host {
         }
     }
 
-    /// The one root certificate this host's chain must end in. One per host is
-    /// both stricter and faster: checking the gateway against X1, the RSA root
-    /// that cross-signs X2, freezes the UI three times as long.
-    fn root(self) -> &'static [u8] {
+    const fn uses_cloudflare_rsa_tls13(self) -> bool {
+        matches!(self, Host::WifiList) || (matches!(self, Host::LlmGateway) && LLM_HOST_CLOUDFLARE)
+    }
+
+    /// Build the trusted CA chain for this host inside the current TLS arena.
+    fn ca_chain(self) -> Result<Certificate<'static>, SessionError> {
         match self {
-            // GTS Root R4 when LLM_HOST_ROOT="cloudflare" (cloud/watch-agent);
-            // otherwise ISRG Root X2, valid until 2040-09-17.
-            Host::LlmGateway if LLM_HOST_CLOUDFLARE => include_bytes!("certs/gts_root_r4.der"),
-            Host::LlmGateway => include_bytes!("certs/isrg_root_x2.der"),
+            Host::LlmGateway if LLM_HOST_CLOUDFLARE => {
+                Certificate::new(X509::PEM(CLOUDFLARE_RSA_CA_BUNDLE)).map_err(SessionError::MbedTls)
+            }
+            Host::LlmGateway => Certificate::new_no_copy(include_bytes!("certs/isrg_root_x2.der")),
             // ISRG Root X1, valid until 2035-06-04
-            Host::Deepgram => include_bytes!("certs/isrg_root_x1.der"),
-            // GTS Root R4, valid until 2036-06-22. Cloudflare may switch to another
-            // authority: fetching then stops, and the saved list stays in use.
-            Host::WifiList => include_bytes!("certs/gts_root_r4.der"),
+            Host::Deepgram => Certificate::new_no_copy(include_bytes!("certs/isrg_root_x1.der")),
+            Host::WifiList => {
+                Certificate::new(X509::PEM(CLOUDFLARE_RSA_CA_BUNDLE)).map_err(SessionError::MbedTls)
+            }
         }
     }
 
     /// Bytes for one connection, without the socket buffers: the measured peak of a
-    /// full handshake plus about 2 KB.
+    /// full handshake plus headroom (including TLS 1.3 + RSA-2048 2-cert PEM bundle).
     const fn connection_len(self) -> usize {
         match self {
-            Host::LlmGateway | Host::WifiList => 27_856,
+            Host::LlmGateway | Host::WifiList => 34_816,
             Host::Deepgram => 36_352,
         }
     }
 
-    /// Bytes for a saved session, which includes the server's certificate (2.3
-    /// and 3.8 KB). If a new certificate outgrows this, nothing is saved and every
-    /// handshake is a full one.
+    /// Bytes for a saved session, which includes the server's certificate and
+    /// TLS 1.3 resumption ticket.
     const fn session_len(self) -> usize {
         match self {
-            Host::LlmGateway | Host::WifiList => 2_816,
+            Host::LlmGateway | Host::WifiList => 3_584,
             Host::Deepgram => 4_352,
         }
     }
@@ -439,11 +460,13 @@ static KEPT: Mutex<CriticalSectionRawMutex, RefCell<[Option<Kept>; 3]>> =
 static RELEASES: AtomicU32 = AtomicU32::new(0);
 
 impl Kept {
-    /// Where to resume the host's session, if there is one worth offering.
+    /// Where to resume the host's session, if there is a saved ticket/session worth offering.
     fn address(host: Host) -> Option<IpAddress> {
         KEPT.lock(|k| {
             let kept = &k.borrow()[host as usize];
-            kept.as_ref().filter(|k| k.since.elapsed() <= host.session_life()).map(|k| k.ip)
+            kept.as_ref()
+                .filter(|k| k.session.is_some() && k.since.elapsed() <= host.session_life())
+                .map(|k| k.ip)
         })
     }
 
@@ -462,6 +485,22 @@ impl Kept {
         if RELEASES.load(Ordering::Relaxed) == releases {
             KEPT.lock(|k| k.borrow_mut()[host as usize] = Some(self));
         }
+    }
+
+    /// Frees saved sessions for all hosts other than `keep` to make room in the
+    /// reclaimed pool for a new connection.
+    fn drop_others(keep: Host) {
+        let dropped: [Option<Kept>; 3] = KEPT.lock(|k| {
+            let mut arr = k.borrow_mut();
+            let mut out = [const { None }; 3];
+            for (i, slot) in arr.iter_mut().enumerate() {
+                if i != keep as usize {
+                    out[i] = slot.take();
+                }
+            }
+            out
+        });
+        drop(dropped);
     }
 }
 
@@ -544,6 +583,8 @@ impl Wire<'_> {
 pub struct Stats {
     /// The server took up a saved session.
     pub resumed: bool,
+    /// True when TLS 1.3 was negotiated (1-RTT full handshake).
+    pub tls13: bool,
     /// 0 when resuming, which goes to the address of last time.
     pub dns_ms: u32,
     pub tcp_ms: u32,
@@ -567,6 +608,9 @@ pub struct TlsConn<'a> {
     link: Link<'a>,
     block: Block,
     _lock: Lock,
+    host: Host,
+    releases: u32,
+    session_saved: bool,
     stats: Stats,
     /// An operation failed. mbedTLS's state is then undefined.
     broken: bool,
@@ -610,6 +654,13 @@ pub async fn connect_to_download_host(
     connect_with(stack, host, [RX_DOWNLOAD, TX_LEN], UI_RESERVE).await
 }
 
+/// Connects to [`Host::LlmGateway`] with full-duplex audio buffers for the
+/// single-connection `/v1/voice` WebSocket pipeline (mic PCM up, mu-law down).
+/// Uses [`STT_RESERVE`] because the Ask/Message overlay is already open and parked.
+pub async fn connect_for_voice(stack: Stack<'static>) -> Result<TlsConn<'static>, TlsError> {
+    connect_with(stack, Host::LlmGateway, [RX_VOICE, TX_AUDIO], STT_RESERVE).await
+}
+
 async fn connect_with(
     stack: Stack<'static>,
     host: Host,
@@ -649,10 +700,20 @@ async fn connect_with(
             kept.session = None; // too old
             kept.ip = ip;
         }
-        let Some(block) = Block::open(Use::Connection, host.connection_len()) else {
-            let (free, largest) = tls_mem::pool();
-            println!("[TLS] {host:?}: no room, pool free={free} largest={largest}");
-            return Err(TlsError::NoMemory);
+        let block = match Block::open(Use::Connection, host.connection_len()) {
+            Some(b) => b,
+            None => {
+                // Evict stale sessions for other hosts before giving up on pool room.
+                Kept::drop_others(host);
+                match Block::open(Use::Connection, host.connection_len()) {
+                    Some(b) => b,
+                    None => {
+                        let (free, largest) = tls_mem::pool();
+                        println!("[TLS] {host:?}: no room, pool free={free} largest={largest}");
+                        return Err(TlsError::NoMemory);
+                    }
+                }
+            }
         };
         if esp_alloc::HEAP.free() < reserve + buffers[0] + buffers[1] {
             println!("[TLS] {host:?}: too little left for the UI, heap free={}", esp_alloc::HEAP.free());
@@ -673,17 +734,33 @@ async fn connect_with(
         stats.spare = block.least_free();
         block.trim();
 
-        // The old session first: there is room for one.
+        // Keep the top-of-pool `Kept` block reserved in `KEPT`. For TLS 1.2 the
+        // session is exported immediately; for TLS 1.3 Cloudflare delivers the
+        // NewSessionTicket post-handshake (processed on the first `read()`),
+        // so `TlsConn::try_save_session` fills it into this same reserved block.
         kept.session = None;
-        match kept.block.during(|| link.session.save()) {
-            Ok(session) => {
-                kept.session = Some(session);
-                kept.since = Instant::now();
-                kept.put(host, releases);
+        let mut session_saved = false;
+        if !stats.tls13 {
+            match kept.block.during(|| link.session.save()) {
+                Ok(session) => {
+                    kept.session = Some(session);
+                    kept.since = Instant::now();
+                    session_saved = true;
+                }
+                Err(e) => println!("[TLS] {host:?}: session not saved ({e})"),
             }
-            Err(e) => println!("[TLS] {host:?}: session not saved ({e})"),
         }
-        return Ok(TlsConn { link, block, _lock: lock, stats, broken: false });
+        kept.put(host, releases);
+        return Ok(TlsConn {
+            link,
+            block,
+            _lock: lock,
+            host,
+            releases,
+            session_saved,
+            stats,
+            broken: false,
+        });
     }
 }
 
@@ -720,22 +797,24 @@ async fn open(
 
     // Setting up before connecting: running out of memory here then needs no
     // connection.
-    let setup = Certificate::new_no_copy(host.root()).and_then(|root| {
+    let setup = host.ca_chain().and_then(|root| {
+        let cf_tls13 = host.uses_cloudflare_rsa_tls13();
         let config = SessionConfig::Client(ClientSessionConfig {
             ca_chain: Some(root),
             server_name: host.c_name(),
-            // The only curve with hardware behind it, and both servers take it.
-            // In TLS 1.2 this list also limits the server certificate's own key, and
-            // Cloudflare sends a P-384 one. The key exchange still uses P-256.
-            key_exchange_groups: Some(match host {
-                Host::WifiList => &[TlsGroup::Secp256r1, TlsGroup::Secp384r1],
-                Host::LlmGateway if LLM_HOST_CLOUDFLARE => {
-                    &[TlsGroup::Secp256r1, TlsGroup::Secp384r1]
-                }
-                _ => &[TlsGroup::Secp256r1],
-            }),
-            // 1.3 is always compiled in, but has no restartable curve arithmetic.
-            max_version: Some(TlsVersion::Tls1_2),
+            // P-256 is the only curve with ESP32-C6 hardware ECC acceleration.
+            key_exchange_groups: Some(&[TlsGroup::Secp256r1]),
+            // For Cloudflare, advertise RSA-SHA256 sigalgs only so Cloudflare
+            // serves its RSA-2048 WR1 chain (100% hardware-accelerated on C6)
+            // instead of its software-only P-384 ECDSA chain.
+            signature_algorithms: if cf_tls13 {
+                Some(&[TlsSigAlg::RsaPssRsaeSha256, TlsSigAlg::RsaPkcs1Sha256])
+            } else {
+                None
+            },
+            // TLS 1.3 (1-RTT) for hardware-accelerated Cloudflare RSA-2048;
+            // TLS 1.2 for legacy hosts that rely on ecp-restartable.
+            max_version: if cf_tls13 { None } else { Some(TlsVersion::Tls1_2) },
             // Authentication mode `Required` is the default.
             ..ClientSessionConfig::new()
         });
@@ -776,8 +855,10 @@ async fn open(
         session.stream().reset().await;
         return Err(e);
     }
+    let tls13 = session.tls_version() == Some(TlsVersion::Tls1_3);
     let stats = Stats {
         resumed: received < RESUMED_BELOW,
+        tls13,
         dns_ms: 0,
         tcp_ms,
         handshake_ms,
@@ -839,7 +920,30 @@ impl TlsConn<'_> {
         // its transport reported the end of the stream. mbedtls-rs's never does;
         // it fails with `Io` instead, which becomes `Truncated` here.
         let result = with_timeout(IDLE_TIMEOUT, self.link.session.read(buf)).await;
-        self.judge(result, TlsError::Truncated)
+        let out = self.judge(result, TlsError::Truncated);
+        if out.is_ok() && !self.session_saved {
+            self.try_save_session();
+        }
+        out
+    }
+
+    /// Captures a post-handshake TLS 1.3 NewSessionTicket into this host's
+    /// already-reserved `Kept` block once mbedTLS has processed it.
+    fn try_save_session(&mut self) {
+        if self.session_saved || self.broken || RELEASES.load(Ordering::Relaxed) != self.releases {
+            return;
+        }
+        let maybe_kept = KEPT.lock(|k| k.borrow_mut()[self.host as usize].take());
+        let Some(mut kept) = maybe_kept else {
+            return;
+        };
+        kept.session = None;
+        if let Ok(saved) = kept.block.during(|| self.link.session.save()) {
+            kept.session = Some(saved);
+            kept.since = Instant::now();
+            self.session_saved = true;
+        }
+        kept.put(self.host, self.releases);
     }
 
     /// Sends all of `data`, and waits until the server has it.
@@ -882,6 +986,7 @@ impl TlsConn<'_> {
 
     /// Tells the server that this is the end, and frees everything.
     pub async fn close(mut self) {
+        self.try_save_session();
         if !self.broken {
             let _ = with_timeout(CLOSE_TIMEOUT, self.link.session.close()).await;
         }

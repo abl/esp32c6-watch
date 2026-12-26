@@ -199,9 +199,17 @@ impl CaptureBuf {
         let heap_free = esp_alloc::HEAP.free();
         #[cfg(feature = "https")]
         if !self.connected {
-            let has_session = super::tls::has_session(super::tls::Host::Deepgram);
-            // Deepgram Connection (36,352 B) + optional Session (4,352 B) + ~3 KB slack.
-            let recl_need = if has_session { 39 * 1024 } else { 44 * 1024 };
+            let (recl_need, sock_bytes) = if super::voice_pipe::enabled() {
+                let has_session = super::tls::has_session(super::tls::Host::LlmGateway);
+                // Gateway Connection (34,816 B) + optional Session (3,584 B) + ~2 KB slack.
+                let recl = if has_session { 37 * 1024 } else { 40 * 1024 };
+                (recl, 12 * 1024)
+            } else {
+                let has_session = super::tls::has_session(super::tls::Host::Deepgram);
+                // Deepgram Connection (36,352 B) + optional Session (4,352 B) + ~3 KB slack.
+                let recl = if has_session { 39 * 1024 } else { 44 * 1024 };
+                (recl, 10 * 1024)
+            };
             let (_recl_free, recl_largest) = super::tls_mem::pool();
             if recl_largest < recl_need + SLAB_BYTES {
                 return 0;
@@ -213,8 +221,8 @@ impl CaptureBuf {
             } else {
                 8 * 1024
             };
-            // Reclaimed TLS blocks + 10 KB socket buffers + STT_RESERVE (8 KB) + 4 KB slack.
-            let total_need = recl_need + 10 * 1024 + super::tls::STT_RESERVE + 4 * 1024 + wifi_margin;
+            // Reclaimed TLS blocks + socket buffers + STT_RESERVE (8 KB) + 4 KB slack.
+            let total_need = recl_need + sock_bytes + super::tls::STT_RESERVE + 4 * 1024 + wifi_margin;
             let total_slabs = heap_free.saturating_sub(total_need) / SLAB_BYTES;
             return cap_left.min(total_slabs);
         }

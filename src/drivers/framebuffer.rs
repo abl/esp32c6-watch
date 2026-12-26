@@ -83,6 +83,12 @@ impl Framebuffer {
     /// shell reclaims it on exit. `None` = the heap can't fit it right now
     /// (anything already allocated is dropped on the way out).
     pub fn try_new() -> Option<Self> {
+        // Evict any cached TLS session (~2.8 KB at the top of the reclaimed
+        // pool) so games always have maximum headroom while normal screens keep
+        // their TLS session warm for instant resumed handshakes.
+        #[cfg(feature = "https")]
+        crate::net::tls::release();
+
         let mut strips: Vec<Vec<u8>> = Vec::new();
         strips.try_reserve_exact(N_STRIPS).ok()?;
         for i in 0..N_STRIPS {

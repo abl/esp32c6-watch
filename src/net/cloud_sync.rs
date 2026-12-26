@@ -20,8 +20,8 @@ use esp_println::println;
 
 use super::https::{self, HttpsError};
 use super::ota_http;
-use super::tls::{Host, TlsError};
-use super::wifi_list::TOKEN;
+use super::tls::{Host, TlsConn, TlsError};
+use super::wifi_list::{fleet_host, fleet_token};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE: usize = 1024;
@@ -39,10 +39,13 @@ fn buffer(len: usize) -> Option<Vec<u8>> {
 
 /// Check in with the Cloudflare Worker. Logs outcome; never prints secrets.
 pub async fn sync(stack: Stack<'static>, batt_pct: u8) {
-    if TOKEN.is_empty() || Host::WifiList.name().is_none() {
+    let (Some(host), token) = (fleet_host(), fleet_token()) else {
+        return;
+    };
+    if token.is_empty() {
         return;
     }
-    let work = https::try_pin(do_sync(stack, batt_pct));
+    let work = https::try_pin(do_sync(stack, host, token, batt_pct));
     let result = match work {
         Some(f) => with_timeout(TIMEOUT, f)
             .await
@@ -54,11 +57,47 @@ pub async fn sync(stack: Stack<'static>, batt_pct: u8) {
     }
 }
 
-async fn do_sync(stack: Stack<'static>, batt_pct: u8) -> Result<(), HttpsError> {
+/// Like [`sync`], reusing an already-open keep-alive [`TlsConn`] so a boot/sync
+/// burst pays only one TCP+TLS handshake for both WiFi list and telemetry sync.
+pub async fn sync_on(conn: &mut TlsConn<'_>, host: Host, batt_pct: u8) -> bool {
+    let token = fleet_token();
+    if token.is_empty() {
+        return true;
+    }
+    let result = with_timeout(TIMEOUT, do_sync_on(conn, host, token, batt_pct))
+        .await
+        .unwrap_or(Err(HttpsError::Tls(TlsError::Timeout)));
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            println!("[SYNC] failed: {e:?}");
+            false
+        }
+    }
+}
+
+async fn do_sync(
+    stack: Stack<'static>,
+    host: Host,
+    token: &str,
+    batt_pct: u8,
+) -> Result<(), HttpsError> {
+    let mut conn = super::tls::connect(stack, host).await?;
+    let res = do_sync_on(&mut conn, host, token, batt_pct).await;
+    conn.close().await;
+    res
+}
+
+async fn do_sync_on(
+    conn: &mut TlsConn<'_>,
+    host: Host,
+    token: &str,
+    batt_pct: u8,
+) -> Result<(), HttpsError> {
     let short = || HttpsError::Tls(TlsError::NoMemory);
     let mut auth = heapless::String::<160>::new();
-    if auth.push_str("Bearer ").is_err() || auth.push_str(TOKEN).is_err() {
-        println!("[SYNC] WIFI_LIST_TOKEN is too long");
+    if auth.push_str("Bearer ").is_err() || auth.push_str(token).is_err() {
+        println!("[SYNC] token is too long");
         return Ok(());
     }
 
@@ -79,7 +118,7 @@ async fn do_sync(stack: Stack<'static>, batt_pct: u8) -> Result<(), HttpsError> 
         ("User-Agent", "watch"),
     ];
     let req = https::Request {
-        host: Host::WifiList,
+        host,
         method: "POST",
         path: "/device/sync",
         headers: &headers,
@@ -88,7 +127,7 @@ async fn do_sync(stack: Stack<'static>, batt_pct: u8) -> Result<(), HttpsError> 
     };
     let mut resp = buffer(MAX_RESPONSE).ok_or_else(short)?;
     let mut len = 0usize;
-    let r = https::request(stack, &req, |_, part| {
+    let (r, _) = https::request_on(conn, &req, false, |_, part| {
         resp[len..len + part.len()].copy_from_slice(part);
         len += part.len();
     })

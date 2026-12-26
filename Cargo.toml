@@ -1,8 +1,8 @@
 [workspace]
 members = [".", "crates/*"]
-# The vendored Slint renderer fork is a [patch.crates-io] source, not a
-# workspace member — keeps `cargo test --workspace` (host crates) untouched.
-exclude = ["crates/i-slint-renderer-software"]
+# The vendored Slint renderer and mbedtls-rs forks are [patch.crates-io]
+# sources, not workspace members — keeps `cargo test --workspace` untouched.
+exclude = ["crates/i-slint-renderer-software", "crates/mbedtls-rs"]
 
 [package]
 name = "esp32c6-watch"
@@ -450,6 +450,7 @@ sigil-id = { path = "crates/sigil-id" }
 # README for the divergence contract; grep `esp32c6-watch LOCAL PATCH`.
 [patch.crates-io]
 i-slint-renderer-software = { path = "crates/i-slint-renderer-software" }
+mbedtls-rs = { path = "crates/mbedtls-rs" }
 
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html

@@ -15,6 +15,7 @@
 
 pub mod adpcm;
 pub mod chat;
+pub mod voice;
 
 use heapless::String;
 
@@ -22,7 +23,7 @@ pub const TEXT: u8 = 1;
 pub const BINARY: u8 = 2;
 /// A frame's header and mask are at most this much longer than its payload.
 pub const FRAME_EXTRA: usize = 8;
-const MAX_HEAD: usize = 4096;
+pub(crate) const MAX_HEAD: usize = 4096;
 
 /// Writes one masked frame. `None` if `out` is too small or `payload` is over 64 KB.
 pub fn frame(opcode: u8, payload: &[u8], mask: [u8; 4], out: &mut [u8]) -> Option<usize> {
@@ -179,7 +180,7 @@ const KEY: &[u8] = b"\"transcript\":\"";
 
 /// Finds the first `"key":"..."` of a message and decodes the string. `key` is given with
 /// its quotes and colon, up to the quote that opens the string.
-enum Json {
+pub(crate) enum Json {
     Seek(usize),
     /// `gap`: a space is due before the first character of this phrase.
     Text { utf8: u32, more: u8, gap: bool },
@@ -191,11 +192,11 @@ enum Json {
 }
 
 impl Json {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Json::Seek(0)
     }
 
-    fn push<const N: usize>(&mut self, key: &[u8], b: u8, out: &mut String<N>) {
+    pub(crate) fn push<const N: usize>(&mut self, key: &[u8], b: u8, out: &mut String<N>) {
         *self = match *self {
             // Inside other strings a quote is escaped, so `key` cannot appear there.
             Json::Seek(n) if b == key[n] => {

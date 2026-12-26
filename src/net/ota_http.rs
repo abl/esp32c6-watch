@@ -53,11 +53,11 @@ pub const URL: &str = match option_env!("OTA_URL") {
 /// True when an explicit `OTA_URL` was baked into this build.
 pub const URL_SET: bool = option_env!("OTA_URL").is_some();
 
-/// True when Cloudflare HTTPS OTA is configured (`WIFI_LIST_HOST` + `WIFI_LIST_TOKEN`).
+/// True when Cloudflare HTTPS OTA is configured (`WIFI_LIST_HOST` or consolidated `LLM_HOST`).
 pub fn cloud_configured() -> bool {
     #[cfg(feature = "https")]
     {
-        !super::wifi_list::TOKEN.is_empty() && super::tls::Host::WifiList.name().is_some()
+        !super::wifi_list::fleet_token().is_empty() && super::wifi_list::fleet_host().is_some()
     }
     #[cfg(not(feature = "https"))]
     {
@@ -311,7 +311,7 @@ async fn run_https(
     use core::fmt::Write as _;
     use https_proto::{write_head, Parser, Step};
     use super::https;
-    use super::tls::{self, Host};
+    use super::tls;
 
     // --- Slot selection (MMU-verified, #55 guard) ---------------------------
     let mut pt_mem = Vec::new();
@@ -358,9 +358,12 @@ async fn run_https(
     let slot_size = target_entry.len() as u64;
 
     // --- Auth header + manifest fetch ---------------------------------------
+    let fleet_host = super::wifi_list::fleet_host().ok_or("cloud host not set")?;
     let mut auth = String::<160>::new();
-    if auth.push_str("Bearer ").is_err() || auth.push_str(super::wifi_list::TOKEN).is_err() {
-        return Err("refused: WIFI_LIST_TOKEN too long");
+    if auth.push_str("Bearer ").is_err()
+        || auth.push_str(super::wifi_list::fleet_token()).is_err()
+    {
+        return Err("refused: cloud token too long");
     }
     let sigil = crate::net::sigil::get().sigil.as_str();
     let mut mpath = String::<80>::new();
@@ -368,7 +371,7 @@ async fn run_https(
 
     let headers = [("Authorization", auth.as_str()), ("User-Agent", "watch")];
     let mreq = https::Request {
-        host: Host::WifiList,
+        host: fleet_host,
         method: "GET",
         path: mpath.as_str(),
         headers: &headers,
@@ -420,7 +423,7 @@ async fn run_https(
     const OTA_SLICE: u64 = 64 * 1024;
     const SLICE_MAX_RETRIES: u8 = 3;
 
-    let host = Host::WifiList.name().ok_or("cloud host not set")?;
+    let host = fleet_host.name().ok_or("cloud host not set")?;
     let mut head_buf = Vec::new();
     head_buf.try_reserve_exact(512).map_err(|_| "no memory for head")?;
     head_buf.resize(512, 0);
@@ -460,7 +463,7 @@ async fn run_https(
             };
             let head_len = write_head(&req_fields, &mut head_buf).map_err(|_| "bad ota request")?;
 
-            let mut conn = match tls::connect_to_download_host(stack, Host::WifiList).await {
+            let mut conn = match tls::connect_to_download_host(stack, fleet_host).await {
                 Ok(c) => c,
                 Err(e) => {
                     println!("[OTA] slice @{offset} tls connect error (try {}): {e:?}", attempt + 1);

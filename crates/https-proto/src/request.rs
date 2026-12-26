@@ -53,13 +53,27 @@ const OWNED: [&str; 4] = ["Host", "Connection", "Content-Length", "Transfer-Enco
 /// - header values: anything but control characters. That includes tab, which
 ///   HTTP allows but no header here needs.
 pub fn write_head(req: &Request<'_>, out: &mut [u8]) -> Result<usize, HeadError> {
+    write_head_with(req, "close", out)
+}
+
+/// Like [`write_head`], but writes `Connection: keep-alive` so multiple
+/// requests can share one TLS connection.
+pub fn write_head_keep_alive(req: &Request<'_>, out: &mut [u8]) -> Result<usize, HeadError> {
+    write_head_with(req, "keep-alive", out)
+}
+
+fn write_head_with(
+    req: &Request<'_>,
+    connection: &str,
+    out: &mut [u8],
+) -> Result<usize, HeadError> {
     let written = if is_valid(req) {
         let mut w = Cursor {
             out: &mut *out,
             len: 0,
         };
         // The only possible error is a full buffer.
-        write_fields(req, &mut w)
+        write_fields(req, connection, &mut w)
             .map(|()| w.len)
             .map_err(|_| HeadError::TooLong)
     } else {
@@ -71,7 +85,7 @@ pub fn write_head(req: &Request<'_>, out: &mut [u8]) -> Result<usize, HeadError>
     written
 }
 
-fn write_fields(req: &Request<'_>, w: &mut Cursor<'_>) -> fmt::Result {
+fn write_fields(req: &Request<'_>, connection: &str, w: &mut Cursor<'_>) -> fmt::Result {
     let Request {
         method,
         host,
@@ -81,7 +95,7 @@ fn write_fields(req: &Request<'_>, w: &mut Cursor<'_>) -> fmt::Result {
     } = req;
     write!(
         w,
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: {connection}\r\n"
     )?;
     if let Some(len) = body_len {
         write!(w, "Content-Length: {len}\r\n")?;
@@ -198,6 +212,18 @@ mod tests {
         let n = write_head(&GET, &mut out).unwrap();
         assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), GET_HEAD);
         assert!(out[n..].iter().all(|&b| b == b'G'), "wrote past the head");
+    }
+
+    #[test]
+    fn keep_alive_head_sets_keep_alive_connection() {
+        let mut out = dirty();
+        let n = write_head_keep_alive(&GET, &mut out).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out[..n]).unwrap(),
+            "GET /v1/models HTTP/1.1\r\nHost: llm.example\r\n\
+             Connection: keep-alive\r\nAuthorization: Bearer k3y\r\n\
+             Accept: */*\r\n\r\n"
+        );
     }
 
     #[test]

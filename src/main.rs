@@ -5489,11 +5489,6 @@ async fn main(_spawner: Spawner) -> ! {
                     };
                     if crate::net::net_task::send(cmd) {
                         voice_hold_up = voice_want;
-                        // The saved TLS session would keep games from starting.
-                        #[cfg(feature = "https")]
-                        if !voice_want {
-                            crate::net::tls::release();
-                        }
                     }
                 }
                 if climate_session_want {
@@ -6127,6 +6122,8 @@ async fn main(_spawner: Spawner) -> ! {
                         said => voice_question = said.filter(|_| app_state == AppState::Ask),
                     }
                 }
+                #[cfg(feature = "https")]
+                let mut voice_session: Option<alloc::boxed::Box<crate::net::voice_pipe::VoiceSession>> = None;
                 if voice_page && voice_pressed {
                     use core::sync::atomic::Ordering;
                     // Ensure Hold::Voice is raised BEFORE parking this loop (e.g. a second
@@ -6242,12 +6239,57 @@ async fn main(_spawner: Spawner) -> ! {
                     };
 
                     #[cfg(feature = "https")]
+                    let use_pipe = crate::net::voice_pipe::enabled();
+                    #[cfg(feature = "https")]
                     let direct = crate::net::deepgram::enabled();
-                    #[cfg(not(feature = "https"))]
-                    let direct = false;
 
                     #[cfg(feature = "https")]
-                    let (result, peak_dbfs) = if direct {
+                    let (result, peak_dbfs) = if use_pipe {
+                        #[cfg(feature = "story")]
+                        let is_story_note = story_note_pending;
+                        #[cfg(not(feature = "story"))]
+                        let is_story_note = false;
+                        let ask_mode = app_state != AppState::Message && !is_story_note;
+                        let want_speak = cfg!(feature = "tts") && !muted;
+                        let ask_wt = wall_time_now(last_dt.as_ref(), Instant::now().as_secs());
+                        let ask_sched = if ask_mode {
+                            timer_engine.encode_schedule(ask_wt.to_secs())
+                        } else {
+                            heapless::String::new()
+                        };
+                        let (pipe_res, peak) = match crate::net::https::try_pin(
+                            crate::net::voice_pipe::open_and_upload(
+                                stack,
+                                &cap_buf,
+                                &rx,
+                                min_chunks,
+                                ask_mode,
+                                want_speak,
+                                ask_sched.as_str(),
+                            ),
+                        ) {
+                            Some(fut) => join(fut, monitor).await,
+                            None => {
+                                mic_capture::RECORDING.store(false, Ordering::Relaxed);
+                                (Err("Out of memory - close a game"), i32::MIN)
+                            }
+                        };
+                        let text_res = match pipe_res {
+                            Ok(Some(sess)) => {
+                                let mut t = heapless::String::<{ voice_stt::MAX_TRANSCRIPT }>::new();
+                                let _ = t.push_str(sess.transcript());
+                                if ask_mode && !t.is_empty() {
+                                    voice_session = Some(sess);
+                                } else {
+                                    sess.close().await;
+                                }
+                                Ok(t)
+                            }
+                            Ok(None) => Ok(heapless::String::new()),
+                            Err(e) => Err(e),
+                        };
+                        (text_res, peak)
+                    } else if direct {
                         // On the heap: in this task's future it would cost static RAM.
                         match crate::net::https::try_pin(crate::net::deepgram::utterance(
                             stack,
@@ -6425,8 +6467,9 @@ async fn main(_spawner: Spawner) -> ! {
                     shell.request_redraw(); // paint the transcript/error promptly
                 }
 
-                // Answer the question, on the screen and aloud (net/ask.rs). Parks this
-                // loop like the hold above, so a finger on the screen ends it.
+                // Answer the question, on the screen and aloud. When `voice_session`
+                // is open (/v1/voice pipeline), both the answer and TTS audio stream
+                // over the same already-open TLS connection (zero extra handshakes).
                 #[cfg(feature = "https")]
                 if let Some(question) = voice_question {
                     use crate::net::{ask, https::try_pin};
@@ -6443,16 +6486,24 @@ async fn main(_spawner: Spawner) -> ! {
                     voice_answered = false;
                     shell.set_voice_state(6); // thinking
                     shell.render(&mut display);
-                    let ask_wt = wall_time_now(last_dt.as_ref(), Instant::now().as_secs());
-                    let ask_sched = timer_engine.encode_schedule(ask_wt.to_secs());
-                    let result = match try_pin(ask::answer(
-                        stack,
-                        question.as_str(),
-                        ask_sched.as_str(),
-                        &mut tapped,
-                    )) {
-                        Some(answer) => answer.await,
-                        None => Err("Out of memory - close a game"),
+                    let mut piped_sess = voice_session.take();
+                    let result = if let Some(sess) = piped_sess.as_mut() {
+                        match try_pin(sess.wait_answer(&mut tapped)) {
+                            Some(answer) => answer.await,
+                            None => Err("Out of memory - close a game"),
+                        }
+                    } else {
+                        let ask_wt = wall_time_now(last_dt.as_ref(), Instant::now().as_secs());
+                        let ask_sched = timer_engine.encode_schedule(ask_wt.to_secs());
+                        match try_pin(ask::answer(
+                            stack,
+                            question.as_str(),
+                            ask_sched.as_str(),
+                            &mut tapped,
+                        )) {
+                            Some(answer) => answer.await,
+                            None => Err("Out of memory - close a game"),
+                        }
                     };
                     match result {
                         Ok(Some(reply)) => {
@@ -6485,24 +6536,42 @@ async fn main(_spawner: Spawner) -> ! {
                             shell.set_voice_answer(&answer);
                             voice_answered = true;
                             #[cfg(feature = "tts")]
-                            if !muted && crate::net::deepgram::enabled() {
-                                shell.set_voice_state(7); // speaking
-                                // Now: nothing may be drawn while it plays.
-                                shell.render(&mut display);
-                                let speech = ask::speak(
-                                    stack,
-                                    &answer,
-                                    &mut amp_en,
-                                    &mut audio_codec,
-                                    &mut tapped,
-                                );
-                                let spoken = match try_pin(speech) {
-                                    Some(speech) => speech.await,
-                                    None => Err("out of memory"),
-                                };
-                                // The answer is on the screen: silence needs no message there.
-                                if let Err(e) = spoken {
-                                    println!("[SAY] failed: {e}");
+                            if !muted {
+                                if let Some(sess) = piped_sess.as_mut() {
+                                    shell.set_voice_state(7); // speaking
+                                    // Now: nothing may be drawn while it plays.
+                                    shell.render(&mut display);
+                                    let speech = sess.speak(
+                                        &mut amp_en,
+                                        &mut audio_codec,
+                                        &mut tapped,
+                                    );
+                                    let spoken = match try_pin(speech) {
+                                        Some(speech) => speech.await,
+                                        None => Err("out of memory"),
+                                    };
+                                    if let Err(e) = spoken {
+                                        println!("[VOICE] speak failed: {e}");
+                                    }
+                                } else if crate::net::deepgram::enabled() {
+                                    shell.set_voice_state(7); // speaking
+                                    // Now: nothing may be drawn while it plays.
+                                    shell.render(&mut display);
+                                    let speech = ask::speak(
+                                        stack,
+                                        &answer,
+                                        &mut amp_en,
+                                        &mut audio_codec,
+                                        &mut tapped,
+                                    );
+                                    let spoken = match try_pin(speech) {
+                                        Some(speech) => speech.await,
+                                        None => Err("out of memory"),
+                                    };
+                                    // The answer is on the screen: silence needs no message there.
+                                    if let Err(e) = spoken {
+                                        println!("[SAY] failed: {e}");
+                                    }
                                 }
                             }
                             shell.set_voice_state(3);
@@ -6513,9 +6582,14 @@ async fn main(_spawner: Spawner) -> ! {
                             shell.set_voice_state(4);
                         }
                     }
+                    if let Some(sess) = piped_sess {
+                        sess.close().await;
+                    }
                     // Listening to it was using the watch: time to read it once more.
                     last_interaction = Instant::now();
                     shell.request_redraw();
+                } else if let Some(sess) = voice_session.take() {
+                    sess.close().await;
                 }
 
                 // === Read the newest notification aloud (#read-aloud) ========

@@ -36,6 +36,12 @@ import {
   validateRealmConfig,
 } from "./realm.js";
 import { page } from "./page.js";
+import {
+  checkNotification,
+  handleDeviceRoute,
+  resolveTargetBuild,
+} from "./fleet.js";
+import { parseVoiceParams, runVoiceSession } from "./voice.js";
 
 const HEADERS = {
   "Cache-Control": "no-store",
@@ -1647,6 +1653,79 @@ export default {
       return json({ ok: true, service: "watch-agent" }, 200, extra);
     }
 
+    // ---- Consolidated watch fleet, WiFi list & signed OTA (/device/*) ----
+    if (url.pathname.startsWith("/device/")) {
+      const auth = req.headers.get("Authorization");
+      const ok =
+        (await deviceOk(auth, env.DEVICE_TOKEN_SHA256)) ||
+        (env.WIFI_LIST_TOKEN_SHA256 && (await deviceOk(auth, env.WIFI_LIST_TOKEN_SHA256)));
+      if (!ok) return reply("denied", 401, undefined, extra);
+      return handleDeviceRoute(req, url, env, {
+        reply: (body, status = 200, type = "text/plain; charset=utf-8", more = {}) =>
+          reply(body, status, type, { ...extra, ...more }),
+        headers: { ...HEADERS, ...extra },
+      });
+    }
+
+    // ---- Single-connection proxied voice pipeline (WebSocket /v1/voice) ----
+    if (url.pathname === "/v1/voice") {
+      if (!(await deviceOk(req.headers.get("Authorization"), env.DEVICE_TOKEN_SHA256))) {
+        return json({ error: { message: "Unauthorized" } }, 401, extra);
+      }
+      if ((req.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
+        return reply("Expected WebSocket upgrade", 426, undefined, extra);
+      }
+
+      const { mode, speak, model: requestedModel, voice } = parseVoiceParams(url);
+      const sigil = normalizeSigil(req.headers.get("X-Watch-Sigil")) ?? "unknown-watch";
+      const watchScheduleRaw = req.headers.get("X-Watch-Schedule") ?? "";
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+
+      const runTurn = async (question) => {
+        const reg = registryStub(ctx);
+        const { profile } = await withSpan("registry.resolve", { "watch.sigil": sigil }, () =>
+          reg.resolveWatch(sigil),
+        );
+        if (!profile) {
+          return { text: "This watch is not set up yet. Ask a parent to assign it online.", watchCmds: "" };
+        }
+        const completion = await agentStub(ctx, profile.id).handleTurn({
+          sigil,
+          profile,
+          question,
+          requestedModel,
+          watchScheduleRaw,
+          traceId,
+        });
+        return {
+          text: completion?.choices?.[0]?.message?.content ?? "",
+          watchCmds: typeof completion?.watch_cmds === "string" ? completion.watch_cmds : "",
+        };
+      };
+
+      // Attach listeners inside runVoiceSession BEFORE calling server.accept()
+      // so no early binary PCM frames arriving right after the 101 upgrade are lost.
+      const sessionPromise = withSpan(
+        "voice.pipeline",
+        { "watch.sigil": sigil, "voice.mode": mode, "voice.speak": speak, "voice.tts_voice": voice },
+        (span) =>
+          runVoiceSession({
+            watchWs: server,
+            acceptWatch: true,
+            apiKey: env.DEEPGRAM_API_KEY,
+            mode,
+            speak,
+            voice,
+            runTurn,
+            span,
+          }),
+      );
+      ctx.waitUntil(sessionPromise);
+
+      return new Response(null, { status: 101, webSocket: client, headers: extra });
+    }
+
     // ---- Device OpenAI-compatible API (/v1/models, /v1/chat/completions) ----
     if (url.pathname === "/v1/models" || url.pathname === "/v1/chat/completions") {
       if (!(await deviceOk(req.headers.get("Authorization"), env.DEVICE_TOKEN_SHA256))) {
@@ -1700,36 +1779,6 @@ export default {
 
     // ---- Parent Admin UI & API (Cloudflare Access) ----
     if (url.pathname !== "/admin" && !url.pathname.startsWith("/admin/")) {
-      // ---- Minecraft Realm presence routes ----
-      if (p === "/admin/api/realm" && req.method === "GET") {
-        return json(await realmStub(ctx).getAdminState(), 200, extra);
-      }
-      if (p === "/admin/api/realm/auth/start" && req.method === "POST") {
-        return json(await realmStub(ctx).startAuth(), 200, extra);
-      }
-      if (p === "/admin/api/realm/auth/poll" && req.method === "POST") {
-        return json(await realmStub(ctx).pollAuth(), 200, extra);
-      }
-      if (p === "/admin/api/realm/auth/disconnect" && req.method === "POST") {
-        return json(await realmStub(ctx).disconnectAuth(), 200, extra);
-      }
-      if (p === "/admin/api/realm/config" && req.method === "PUT") {
-        const b = await readJsonBody(req);
-        return json(await realmStub(ctx).updateConfig(b), 200, extra);
-      }
-      if (p === "/admin/api/realm/worlds" && req.method === "POST") {
-        return json(await realmStub(ctx).refreshWorlds(), 200, extra);
-      }
-      if (p === "/admin/api/realm/poll" && req.method === "POST") {
-        const res = await realmStub(ctx).pollPresence({ force: true });
-        return json({ ...res, state: await realmStub(ctx).getAdminState() }, 200, extra);
-      }
-      m = /^\/admin\/api\/realm\/players\/([a-zA-Z0-9_-]{3,40})$/.exec(p);
-      if (m && req.method === "PUT") {
-        const b = await readJsonBody(req);
-        return json(await realmStub(ctx).updatePlayerNickname(m[1], b.nickname ?? ""), 200, extra);
-      }
-
       return reply("not found", 404, undefined, extra);
     }
 
@@ -1873,6 +1922,43 @@ export default {
           () => agentStub(ctx, profileId).parentRevertMemory(memId, b.auditId, { parentEmail: email, traceId }),
         );
         return json({ memory: mem }, 200, extra);
+      }
+
+      // ---- Consolidated Fleet, WiFi List & Notifications admin routes ----
+      if (p === "/admin/api/networks") {
+        if (!env.STORE) return json({ error: "WiFi store not configured" }, 503, extra);
+        const store = env.STORE.getByName("list");
+        if (req.method === "GET") {
+          const s = await store.read();
+          return json(s.list.map(({ id, ssid, psk }) => ({ id, ssid, open: psk === "" })), 200, extra);
+        }
+        const b = await readJsonBody(req, 2000);
+        const r =
+          req.method === "PUT"
+            ? await store.upsert({ id: b.id, ssid: b.ssid, psk: b.psk })
+            : req.method === "DELETE"
+              ? await store.remove(b.id)
+              : null;
+        if (!r) return reply("method", 405, undefined, extra);
+        return r.ok ? json({}, 200, extra) : json({ error: r.error }, 400, extra);
+      }
+
+      if (p === "/admin/api/fleet" && req.method === "GET") {
+        if (!env.FLEET) return json({ error: "Fleet not configured" }, 503, extra);
+        const data = await env.FLEET.getByName("fleet").listFleet();
+        const otaDefault = await resolveTargetBuild(env.OTA_BUCKET, null);
+        return json({ ...data, otaDefault }, 200, extra);
+      }
+
+      if (p === "/admin/api/notify" && req.method === "POST") {
+        if (!env.FLEET) return json({ error: "Fleet not configured" }, 503, extra);
+        const n = checkNotification(await readJsonBody(req, 1024));
+        return json(await env.FLEET.getByName("fleet").postNotification(n), 200, extra);
+      }
+
+      if (p === "/admin/api/notifications" && req.method === "DELETE") {
+        if (!env.FLEET) return json({ error: "Fleet not configured" }, 503, extra);
+        return json(await env.FLEET.getByName("fleet").clearNotifications(), 200, extra);
       }
 
       // ---- Minecraft Realm presence routes ----

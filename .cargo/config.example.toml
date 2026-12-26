@@ -28,15 +28,21 @@ target = "riscv32imac-unknown-none-elf"
 #   MQTT_USER="..."  MQTT_PASS="..."  # from the vault, never committed
 #
 # On-watch HTTPS (feature `https`). Host name only: no https://, port or path. It is
-# compiled in and the certificate is checked against it. Without it `https` reports
-# "LLM_HOST is not set". Default root is ISRG Root X2; set LLM_HOST_ROOT="cloudflare"
-# when pointing LLM_HOST at cloud/watch-agent (GTS Root R4).
+# compiled in and the certificate is checked against it.
+#
+# Consolidated single-host setup (`cloud/watch-agent` on Cloudflare): setting ONLY
+# these three lines powers Ask (single-connection `/v1/voice` STT->LLM->TTS pipeline),
+# Message/Story STT, WiFi list, fleet telemetry/notifications, and signed HTTPS OTA —
+# all sharing one saved TLS session and keep-alive connection. No DEEPGRAM_API_KEY
+# or WIFI_LIST_* is needed on the watch!
 #   LLM_HOST="agent.abl.dev"
 #   LLM_HOST_ROOT="cloudflare"
 #   AGENT_API_KEY="your-watch-device-token"   # preferred over BIFROST_API_KEY
+#
+# Optional overrides / legacy split-host setup:
 #   BIFROST_API_KEY="your-gateway-key"        # fallback when talking directly to Bifrost
-#   LLM_MODEL="..."         # which model answers in the Ask app; default cerebras/gpt-oss-120b
+#   LLM_MODEL="..."                           # model override in Ask; default cerebras/gpt-oss-120b
+#   WIFI_LIST_HOST="..."                      # separate cloud/wifi-list host (defaults to LLM_HOST)
+#   WIFI_LIST_TOKEN="..."                     # separate cloud/wifi-list token (defaults to AGENT_API_KEY)
+#   DEEPGRAM_API_KEY="..."                    # legacy direct Deepgram STT/TTS (not needed with cloud/watch-agent)
 # Keys end up readable in the firmware image. Never share an ELF or .bin built with them.
-#   WIFI_LIST_HOST="..."    # cloud/wifi-list; leave both out to use only the saved network
-#   WIFI_LIST_TOKEN="..."
-#   DEEPGRAM_API_KEY="..."  # speech to text and the voice of the answers; leave out to use the bridge

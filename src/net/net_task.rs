@@ -1090,8 +1090,9 @@ pub async fn net_task(
                 crate::net::mqtt_ha::publish_burst(stack, batt).await;
                 #[cfg(feature = "https")]
                 {
+                    // Keep the saved TLS session warm across periodic syncs
+                    // (evicted automatically if a game allocates its framebuffer).
                     crate::net::cloud_sync::sync(stack, batt).await;
-                    crate::net::tls::release();
                 }
                 st.next_announce = Instant::now() + ANNOUNCE_PERIOD;
                 continue;
@@ -1826,11 +1827,48 @@ async fn run_burst(
             }
             #[cfg(feature = "https")]
             {
-                if let Some(at) = config_at {
-                    crate::net::wifi_list::update(stack, flash, at).await;
+                // Run WiFi list + fleet sync over ONE keep-alive TLS connection
+                // and leave the saved TLS session warm so the next Ask / sync
+                // is an instant resumed handshake.
+                if let Some(host) = crate::net::wifi_list::fleet_host() {
+                    if !crate::net::wifi_list::fleet_token().is_empty() {
+                        if let Some(work) = crate::net::https::try_pin(async move {
+                            match crate::net::tls::connect(stack, host).await {
+                                Ok(mut conn) => {
+                                    let st = conn.stats();
+                                    println!(
+                                        "[NET] cloud burst {} {} dns={} tcp={} hs={} ms spare={} B",
+                                        if st.tls13 { "tls1.3" } else { "tls1.2" },
+                                        if st.resumed { "resumed" } else { "full" },
+                                        st.dns_ms,
+                                        st.tcp_ms,
+                                        st.handshake_ms,
+                                        st.spare,
+                                    );
+                                    let mut reusable = true;
+                                    if let Some(at) = config_at {
+                                        reusable = crate::net::wifi_list::update_on(
+                                            &mut conn, host, flash, at,
+                                        )
+                                        .await;
+                                    }
+                                    let synced = if reusable {
+                                        crate::net::cloud_sync::sync_on(&mut conn, host, batt).await
+                                    } else {
+                                        false
+                                    };
+                                    conn.close().await;
+                                    if !synced {
+                                        crate::net::cloud_sync::sync(stack, batt).await;
+                                    }
+                                }
+                                Err(e) => println!("[NET] cloud burst connect failed: {e:?}"),
+                            }
+                        }) {
+                            work.await;
+                        }
+                    }
                 }
-                crate::net::cloud_sync::sync(stack, batt).await;
-                crate::net::tls::release();
             }
             st.holds &= !(Hold::Burst.bit() | Hold::User.bit());
             println!("[NET] burst complete - wifi intent released");

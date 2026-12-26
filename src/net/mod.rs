@@ -28,6 +28,9 @@ pub mod message;
 // A question to the language model, and its answer read aloud.
 #[cfg(feature = "https")]
 pub mod ask;
+// Single-connection proxied voice pipeline (/v1/voice WebSocket on watch-agent).
+#[cfg(feature = "https")]
+pub mod voice_pipe;
 // The list of WiFi networks kept in the cloud (cloud/wifi-list), and choosing from it.
 #[cfg(feature = "https")]
 pub mod wifi_list;

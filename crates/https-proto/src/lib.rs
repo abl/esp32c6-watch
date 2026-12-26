@@ -79,7 +79,7 @@ mod request;
 mod response;
 pub mod utc;
 
-pub use request::{HeadError, Request, write_head};
+pub use request::{HeadError, Request, write_head, write_head_keep_alive};
 pub use response::{
     Head, MAX_CHUNK_DIGITS, MAX_CHUNK_LINE, MAX_HEAD, MAX_LINE, MAX_TRAILER, ParseError, Parser,
     Step,
