@@ -561,6 +561,14 @@ impl ShellUi {
         self.window.release_scene_pool();
     }
 
+    /// Drop Slint's empty pooled render vectors between frames (up to ~13.5 KB
+    /// that otherwise spills into the reclaimed pool after opening Launcher or
+    /// Settings) so overlays like Ask/Message have full contiguous headroom for
+    /// TLS handshakes and audio buffers. They regrow cleanly on the next render.
+    pub fn release_scene_pool(&self) {
+        self.window.release_scene_pool();
+    }
+
     /// #75 forensics gate: drop the Slint component tree on game launch instead
     /// of parking it. **OFF.** This deliberately re-arms the teardown that
     /// panicked with `Freed node aliases existing hole! Bad free?` inside

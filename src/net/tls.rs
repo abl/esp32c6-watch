@@ -72,8 +72,11 @@ const TX_LEN: usize = 2048;
 const TX_AUDIO: usize = 6144;
 /// For [`connect_to_download`]: the same memory, but most of it for receiving.
 const RX_DOWNLOAD: usize = RX_LEN + TX_AUDIO - TX_LEN;
-/// For [`connect_for_voice`]: full-duplex audio (mic PCM up, mu-law down).
-const RX_VOICE: usize = RX_LEN + 2048;
+/// For [`connect_for_voice`]: `/v1/voice` is half-duplex (PCM up during STT,
+/// <= 2048 B mu-law frames down during TTS), so 4 KB each way covers > 8x RTT
+/// to Cloudflare while leaving 4 KB more heap for `VoicePage` + `CaptureBuf`.
+const RX_VOICE: usize = RX_LEN;
+const TX_VOICE: usize = 4096;
 
 /// What must stay free for the UI beside a new connection. Opening a screen took
 /// up to 24 KB of it on the watch, mostly from the main pool.
@@ -81,7 +84,7 @@ const UI_RESERVE: usize = 20 * 1024;
 /// Smaller reserve while the Ask/Message screen is already open and parked in
 /// push-to-talk: no new screen can open, and the buffered audio itself is freed
 /// slab-by-slab as soon as streaming begins.
-pub const STT_RESERVE: usize = 8 * 1024;
+pub const STT_RESERVE: usize = 6 * 1024;
 
 /// Slices of elliptic-curve work between returns to the executor, in mbedTLS's
 /// unit. 250 gives the 50 ms freeze above; without it the gateway's is 1 s.
@@ -226,10 +229,10 @@ impl Host {
     }
 
     /// Bytes for one connection, without the socket buffers: the measured peak of a
-    /// full handshake plus headroom (including TLS 1.3 + RSA-2048 2-cert PEM bundle).
+    /// full handshake (32,128 B for TLS 1.3 RSA-2048) plus headroom.
     const fn connection_len(self) -> usize {
         match self {
-            Host::LlmGateway | Host::WifiList => 34_816,
+            Host::LlmGateway | Host::WifiList => 33_280,
             Host::Deepgram => 36_352,
         }
     }
@@ -654,11 +657,11 @@ pub async fn connect_to_download_host(
     connect_with(stack, host, [RX_DOWNLOAD, TX_LEN], UI_RESERVE).await
 }
 
-/// Connects to [`Host::LlmGateway`] with full-duplex audio buffers for the
+/// Connects to [`Host::LlmGateway`] with half-duplex audio buffers for the
 /// single-connection `/v1/voice` WebSocket pipeline (mic PCM up, mu-law down).
 /// Uses [`STT_RESERVE`] because the Ask/Message overlay is already open and parked.
 pub async fn connect_for_voice(stack: Stack<'static>) -> Result<TlsConn<'static>, TlsError> {
-    connect_with(stack, Host::LlmGateway, [RX_VOICE, TX_AUDIO], STT_RESERVE).await
+    connect_with(stack, Host::LlmGateway, [RX_VOICE, TX_VOICE], STT_RESERVE).await
 }
 
 async fn connect_with(

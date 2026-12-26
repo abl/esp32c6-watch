@@ -6147,6 +6147,9 @@ async fn main(_spawner: Spawner) -> ! {
                     shell.set_voice_state(1); // listening immediately
                     shell.set_voice_level(0.0);
                     shell.render(&mut display);
+                    // Drop Slint's idle ~13.5 KB ScenePool vectors (grown by Launcher/Settings)
+                    // so they don't crowd the reclaimed pool during TLS connect + audio buffering.
+                    shell.release_scene_pool();
                     mic_capture::RECORDING.store(true, Ordering::Relaxed);
 
                     let cap_buf = core::cell::RefCell::new(crate::net::voice_buf::CaptureBuf::new());
@@ -6207,6 +6210,7 @@ async fn main(_spawner: Spawner) -> ! {
                                 // until WiFi lands and allow a deliberate tap to cancel.
                                 shell.set_voice_state(5); // connecting
                                 shell.render(&mut display);
+                                shell.release_scene_pool();
                                 let mut tap_down = 0u8;
                                 loop {
                                     if cap_buf.borrow().over {
@@ -6215,6 +6219,7 @@ async fn main(_spawner: Spawner) -> ! {
                                     if crate::net::net_task::snapshot().phase.ready() {
                                         shell.set_voice_state(2); // transcribing
                                         shell.render(&mut display);
+                                        shell.release_scene_pool();
                                         break;
                                     }
                                     if pretend_hold == 0 {
@@ -6233,6 +6238,7 @@ async fn main(_spawner: Spawner) -> ! {
                             } else {
                                 shell.set_voice_state(2); // transcribing
                                 shell.render(&mut display);
+                                shell.release_scene_pool();
                             }
                         }
                         peak_dbfs
@@ -6270,6 +6276,10 @@ async fn main(_spawner: Spawner) -> ! {
                         ) {
                             Some(fut) => join(fut, monitor).await,
                             None => {
+                                println!(
+                                    "[VOICE] oom boxing open_and_upload, heap free={}",
+                                    esp_alloc::HEAP.free()
+                                );
                                 mic_capture::RECORDING.store(false, Ordering::Relaxed);
                                 (Err("Out of memory - close a game"), i32::MIN)
                             }
@@ -6486,6 +6496,7 @@ async fn main(_spawner: Spawner) -> ! {
                     voice_answered = false;
                     shell.set_voice_state(6); // thinking
                     shell.render(&mut display);
+                    shell.release_scene_pool();
                     let mut piped_sess = voice_session.take();
                     let result = if let Some(sess) = piped_sess.as_mut() {
                         match try_pin(sess.wait_answer(&mut tapped)) {
@@ -6541,6 +6552,7 @@ async fn main(_spawner: Spawner) -> ! {
                                     shell.set_voice_state(7); // speaking
                                     // Now: nothing may be drawn while it plays.
                                     shell.render(&mut display);
+                                    shell.release_scene_pool();
                                     let speech = sess.speak(
                                         &mut amp_en,
                                         &mut audio_codec,

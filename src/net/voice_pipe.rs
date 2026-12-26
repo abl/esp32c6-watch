@@ -39,8 +39,9 @@ use super::tls::{self, Host, TlsConn, TlsError};
 use super::voice_buf::{BufferedSource, CaptureBuf};
 use super::voice_stt::{PcmSource, MAX_TRANSCRIPT};
 
-/// 32 ms of mic audio per binary WS frame (two mic DMA chunks).
-const AUDIO: usize = 1024;
+/// 16 ms of mic audio per binary WS frame (one mic DMA chunk; keeps the boxed
+/// upload future small and cuts mic-to-wire latency in half).
+const AUDIO: usize = 512;
 const WIFI_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -313,34 +314,35 @@ async fn open(
     let speak_flag = if ask_mode && speak { "1" } else { "0" };
     let sigil = crate::net::sigil::get().sigil.as_str();
 
-    let mut head = String::<768>::new();
-    let mut ok = write!(
-        head,
-        "GET /v1/voice?mode={mode}&speak={speak_flag} HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         Authorization: {}\r\n\
-         X-Watch-Sigil: {sigil}\r\n",
-        https::AUTHORIZATION,
-    )
-    .is_ok();
-    if ok && ask_mode && !schedule.is_empty() {
-        ok = write!(head, "X-Watch-Schedule: {schedule}\r\n").is_ok();
-    }
-    if ok {
-        ok = head.push_str("\r\n").is_ok();
-    }
-    if !ok {
-        conn.close().await;
-        return Err("Voice request too large");
-    }
-
-    if let Err(e) = conn.write(head.as_bytes()).await {
-        conn.close().await;
-        return Err(explain_stt(e));
+    {
+        let mut head = String::<512>::new();
+        let mut ok = write!(
+            head,
+            "GET /v1/voice?mode={mode}&speak={speak_flag} HTTP/1.1\r\n\
+             Host: {host}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Authorization: {}\r\n\
+             X-Watch-Sigil: {sigil}\r\n",
+            https::AUTHORIZATION,
+        )
+        .is_ok();
+        if ok && ask_mode && !schedule.is_empty() {
+            ok = write!(head, "X-Watch-Schedule: {schedule}\r\n").is_ok();
+        }
+        if ok {
+            ok = head.push_str("\r\n").is_ok();
+        }
+        if !ok {
+            conn.close().await;
+            return Err("Voice request too large");
+        }
+        if let Err(e) = conn.write(head.as_bytes()).await {
+            conn.close().await;
+            return Err(explain_stt(e));
+        }
     }
 
     let mut session = match try_box(VoiceSession {
@@ -351,10 +353,13 @@ async fn open(
         started: Instant::now(),
     }) {
         Some(s) => s,
-        None => return Err("Out of memory - close a game"),
+        None => {
+            println!("[VOICE] oom boxing VoiceSession, heap free={}", esp_alloc::HEAP.free());
+            return Err("Out of memory - close a game");
+        }
     };
 
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 256];
     while !session.reader.open() {
         let n = match session.conn.read(&mut buf).await {
             Ok(0) => {
@@ -383,57 +388,59 @@ async fn upload_and_wait_transcript<S: PcmSource>(
     resumed: bool,
 ) -> Result<(), &'static str> {
     let rng = esp_hal::rng::Rng::new();
-    let mut pcm = [0u8; AUDIO];
-    let mut out = [0u8; AUDIO + FRAME_EXTRA];
-    let (mut sent, mut done_mic) = (0usize, false);
+    let mut sent = 0usize;
+    {
+        let mut pcm = [0u8; AUDIO];
+        let mut out = [0u8; AUDIO + FRAME_EXTRA];
+        let mut done_mic = false;
 
-    while !done_mic {
-        let mut have = 0;
-        while have < AUDIO {
-            let n = source.next_chunk(&mut pcm[have..]).await;
-            if n == 0 {
-                done_mic = true;
-                break;
+        while !done_mic {
+            let mut have = 0;
+            while have < AUDIO {
+                let n = source.next_chunk(&mut pcm[have..]).await;
+                if n == 0 {
+                    done_mic = true;
+                    break;
+                }
+                have += n;
             }
-            have += n;
-        }
-        if have > 0 {
-            let len = frame(BINARY, &pcm[..have], rng.random().to_le_bytes(), &mut out)
-                .ok_or("Voice service error")?;
-            session.conn.stream(&out[..len]).await.map_err(explain_stt)?;
-            sent += have;
-        }
-        // Drain any early server messages without blocking capture.
-        while session.conn.readable() {
-            let mut buf = [0u8; 256];
-            let n = session.conn.read(&mut buf).await.map_err(explain_stt)?;
-            if n == 0 {
-                session.done = true;
-                break;
+            if have > 0 {
+                let len = frame(BINARY, &pcm[..have], rng.random().to_le_bytes(), &mut out)
+                    .ok_or("Voice service error")?;
+                session.conn.stream(&out[..len]).await.map_err(explain_stt)?;
+                sent += have;
             }
-            let mut got_err = false;
-            session
-                .reader
-                .feed(&buf[..n], |ev| match ev {
-                    Event::Error => got_err = true,
-                    Event::Done | Event::Closed => session.done = true,
-                    _ => {}
-                })
-                .map_err(explain_proto)?;
-            if got_err {
-                println!("[VOICE] server error: {}", session.reader.error());
-                return Err("Speech service error");
+            // Drain any early server messages without blocking capture.
+            while session.conn.readable() {
+                let n = session.conn.read(&mut out[..256]).await.map_err(explain_stt)?;
+                if n == 0 {
+                    session.done = true;
+                    break;
+                }
+                let mut got_err = false;
+                session
+                    .reader
+                    .feed(&out[..n], |ev| match ev {
+                        Event::Error => got_err = true,
+                        Event::Done | Event::Closed => session.done = true,
+                        _ => {}
+                    })
+                    .map_err(explain_proto)?;
+                if got_err {
+                    println!("[VOICE] server error: {}", session.reader.error());
+                    return Err("Speech service error");
+                }
             }
         }
+
+        let len = frame(TEXT, b"{\"type\":\"end\"}", rng.random().to_le_bytes(), &mut out)
+            .ok_or("Voice service error")?;
+        session.conn.write(&out[..len]).await.map_err(explain_stt)?;
     }
 
     let stopped = Instant::now();
-    let len = frame(TEXT, b"{\"type\":\"end\"}", rng.random().to_le_bytes(), &mut out)
-        .ok_or("Voice service error")?;
-    session.conn.write(&out[..len]).await.map_err(explain_stt)?;
-
     let wait = async {
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 384];
         let mut got_transcript = false;
         while !got_transcript && !session.done && !session.reader.closed() {
             let n = session.conn.read(&mut buf).await.map_err(explain_stt)?;
@@ -524,8 +531,8 @@ mod speech {
     use crate::peripherals::audio::Es8311;
     use crate::peripherals::audio_out::{self, PLAY_CHUNK};
 
-    const RING: [usize; 2] = [16 * 1024, 8 * 1024];
-    const AHEAD: usize = 4 * 1024;
+    const RING: [usize; 3] = [12 * 1024, 8 * 1024, 4 * 1024];
+    const AHEAD: usize = 3 * 1024;
     const CHUNK: usize = PLAY_CHUNK / 2;
     const STALL_TIMEOUT: Duration = Duration::from_secs(6);
     const MAX_AUDIO: usize = 40 * 16_000;
@@ -572,6 +579,7 @@ mod speech {
             Some(v)
         });
         let Some(buf) = buf else {
+            println!("[VOICE] oom allocating tts ring, heap free={}", esp_alloc::HEAP.free());
             return Err("Out of memory - close a game");
         };
         let ring = RefCell::new(Ring { buf, at: 0, len: 0, end: None });

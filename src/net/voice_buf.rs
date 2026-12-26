@@ -201,9 +201,9 @@ impl CaptureBuf {
         if !self.connected {
             let (recl_need, sock_bytes) = if super::voice_pipe::enabled() {
                 let has_session = super::tls::has_session(super::tls::Host::LlmGateway);
-                // Gateway Connection (34,816 B) + optional Session (3,584 B) + ~2 KB slack.
-                let recl = if has_session { 37 * 1024 } else { 40 * 1024 };
-                (recl, 12 * 1024)
+                // Gateway Connection (33,280 B) + optional Session (3,584 B) + ~1.5 KB slack.
+                let recl = if has_session { 35 * 1024 } else { 38 * 1024 };
+                (recl, 8 * 1024)
             } else {
                 let has_session = super::tls::has_session(super::tls::Host::Deepgram);
                 // Deepgram Connection (36,352 B) + optional Session (4,352 B) + ~3 KB slack.
