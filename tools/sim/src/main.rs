@@ -367,42 +367,42 @@ const APPS: &[SimApp] = &[
     SimApp { name: "Message",     icon_id: 17, accent: 0x35e0b0, section: 0 }, // 16
 ];
 
-const SECTIONS: [(u8, &str); 3] = [(0, "AUDIO"), (1, "GAMES"), (2, "SYSTEM")];
-
 fn color_hex(hex: u32) -> Color {
     Color::from_rgb_u8(((hex >> 16) & 0xff) as u8, ((hex >> 8) & 0xff) as u8, (hex & 0xff) as u8)
 }
 
 fn build_launcher_pages(slots_per_page: usize) -> (Vec<LauncherTile>, Vec<SharedString>) {
     let slots = slots_per_page.max(1);
+    let mut items: Vec<(usize, &SimApp)> = APPS.iter().enumerate().collect();
+    items.sort_by(|(_, a), (_, b)| {
+        let a_settings = a.name == "Settings";
+        let b_settings = b.name == "Settings";
+        a_settings
+            .cmp(&b_settings)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(b.name))
+    });
     let mut tiles = Vec::new();
     let mut titles = Vec::new();
-    for (sec, label) in SECTIONS {
-        let items: Vec<(usize, &SimApp)> = APPS
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.section == sec)
-            .collect();
-        for chunk in items.chunks(slots) {
-            titles.push(label.into());
-            for (idx, app) in chunk {
-                tiles.push(LauncherTile {
-                    name: app.name.into(),
-                    accent: color_hex(app.accent),
-                    icon_id: app.icon_id,
-                    idx: *idx as i32,
-                    present: true,
-                });
-            }
-            for _ in chunk.len()..slots {
-                tiles.push(LauncherTile {
-                    name: "".into(),
-                    accent: Color::from_rgb_u8(0, 0, 0),
-                    icon_id: 0,
-                    idx: 0,
-                    present: false,
-                });
-            }
+    for chunk in items.chunks(slots) {
+        titles.push("APPS".into());
+        for (idx, app) in chunk {
+            tiles.push(LauncherTile {
+                name: app.name.into(),
+                accent: color_hex(app.accent),
+                icon_id: app.icon_id,
+                idx: *idx as i32,
+                present: true,
+            });
+        }
+        for _ in chunk.len()..slots {
+            tiles.push(LauncherTile {
+                name: "".into(),
+                accent: Color::from_rgb_u8(0, 0, 0),
+                icon_id: 0,
+                idx: 0,
+                present: false,
+            });
         }
     }
     (tiles, titles)

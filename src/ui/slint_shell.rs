@@ -2972,17 +2972,16 @@ fn build_scene(
 }
 
 /// Build the PAGED launcher model from the app registry — the single source of
-/// truth for tile metadata. One page per section (a section that ever outgrows
-/// `slots` apps chunks into repeated pages with the same title). Returns the
-/// page-major tile list — each page padded to exactly `slots` entries with
-/// `present:false` defaults so the Slint grid can index
-/// `tiles[page*slots + slot]` — plus one title per page. `slots` is the
+/// truth for tile metadata. Visible apps are sorted alphabetically
+/// (case-insensitive) with Settings placed at the very end, then chunked into
+/// pages of `slots` tiles (each page padded with `present:false` defaults so
+/// the Slint grid can index `tiles[page*slots + slot]`). `slots` is the
 /// layout's `launcher-slots` (9 on the C6, 8 on the CYD layouts), read from the
 /// scene so the chunking and the grid stride are one number (#94). The
 /// tile `idx` is the app's registry position, so `launch_app(idx)` maps back
 /// through `registry::launch_state(idx)`.
 fn build_launcher_pages(slots: usize) -> (Vec<LauncherTile>, Vec<SharedString>) {
-    use crate::apps::registry::{AppDescriptor, Section, REGISTRY};
+    use crate::apps::registry::{AppDescriptor, REGISTRY};
     let tile = |idx: usize, d: &AppDescriptor| LauncherTile {
         name: SharedString::from(d.name),
         accent: color_from_rgb(d.accent),
@@ -2990,49 +2989,40 @@ fn build_launcher_pages(slots: usize) -> (Vec<LauncherTile>, Vec<SharedString>) 
         idx: idx as i32,
         present: true,
     };
+    let mut all_visible: Vec<(usize, &AppDescriptor)> = REGISTRY
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.hardware_present() && d.enabled())
+        .collect();
+    all_visible.sort_by(|(_, a), (_, b)| {
+        let a_settings = a.state == AppState::Settings;
+        let b_settings = b.state == AppState::Settings;
+        a_settings
+            .cmp(&b_settings)
+            .then_with(|| {
+                a.name
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+            })
+            .then_with(|| a.name.cmp(b.name))
+    });
     let mut tiles: Vec<LauncherTile> = Vec::new();
     let mut titles: Vec<SharedString> = Vec::new();
-    // Audio leads on boards that can speak (has-audio-out — playback). Without
-    // it the section holds at most Story, and a launcher that opens onto a
-    // near-empty page reads as breakage — the games lead instead.
-    let order = if cfg!(feature = "has-audio-out") {
-        [Section::Audio, Section::System, Section::Games]
-    } else {
-        [Section::Games, Section::System, Section::Audio]
-    };
-    let mut all_visible: Vec<(usize, &AppDescriptor)> = Vec::new();
-    for sec in order {
-        for (i, d) in REGISTRY.iter().enumerate() {
-            // hardware_present: capability gate (has-audio); enabled:
-            // temporary launcher visibility gate.
-            if d.section == sec && d.hardware_present() && d.enabled() {
-                all_visible.push((i, d));
-            }
-        }
-    }
-    if all_visible.len() <= slots {
+    let slots = slots.max(1);
+    if all_visible.is_empty() {
         titles.push(SharedString::from("APPS"));
-        for (i, d) in &all_visible {
-            tiles.push(tile(*i, d));
-        }
-        for _ in all_visible.len()..slots {
-            tiles.push(LauncherTile::default()); // present:false pad
+        for _ in 0..slots {
+            tiles.push(LauncherTile::default());
         }
     } else {
-        for sec in order {
-            let apps: Vec<(usize, &AppDescriptor)> = all_visible
-                .iter()
-                .copied()
-                .filter(|(_, d)| d.section == sec)
-                .collect();
-            for chunk in apps.chunks(slots) {
-                titles.push(SharedString::from(sec.label()));
-                for (i, d) in chunk {
-                    tiles.push(tile(*i, d));
-                }
-                for _ in chunk.len()..slots {
-                    tiles.push(LauncherTile::default()); // present:false pad
-                }
+        for chunk in all_visible.chunks(slots) {
+            titles.push(SharedString::from("APPS"));
+            for (i, d) in chunk {
+                tiles.push(tile(*i, d));
+            }
+            for _ in chunk.len()..slots {
+                tiles.push(LauncherTile::default()); // present:false pad
             }
         }
     }

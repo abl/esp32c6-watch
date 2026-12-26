@@ -160,7 +160,7 @@ export component LauncherOverlay {
     // (eyebrow y36, title y56) for 54 px of vertical; here the eyebrow is
     // left-anchored in the strip and the title stays centred, which costs
     // nothing and reads the same left-to-right.
-    CydEyebrow {
+    if root.titles[root.page] != "APPS": CydEyebrow {
         x: Geom.safe-side;
         y: 12px;
         text: "APPS";

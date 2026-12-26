@@ -284,9 +284,8 @@ export component LauncherOverlay {
     Rectangle { width: 100%; height: 100%; background: Theme.scrim; }
     OverlaySwallow {} // #54: chrome beneath must never be hit-testable
 
-    // Eyebrow keeps the launcher's identity when paging across named sections;
-    // hidden when everything fits on one "APPS" page so the label doesn't repeat.
-    if root.page-count > 1: Text {
+    // Eyebrow only when a page title differs from "APPS" so the label never repeats.
+    if root.page-count > 1 && root.titles[root.page] != "APPS": Text {
         x: (parent.width - self.width) / 2;
         y: 36px;
         text: "APPS";
