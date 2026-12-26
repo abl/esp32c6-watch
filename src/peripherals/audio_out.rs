@@ -334,11 +334,22 @@ pub fn drain_queue() {
     while PLAYBACK.try_receive().is_ok() {}
 }
 
+/// Which static clip source [`LONG_CLIP`] is currently streaming.
+#[derive(Clone, Copy)]
+enum LongSource {
+    /// Registered ping chime (8 kHz mono s16le, 2x upsampled).
+    Chime,
+    /// One-shot static 16 kHz mu-law clip (Settings voice preview).
+    #[cfg(all(feature = "tts", feature = "has-audio-out"))]
+    Mulaw(&'static [u8]),
+}
+
 /// A long `&'static` clip streamed straight off its own buffer (the #58 ping
-/// chime): registered once at boot, played by arming `pos`/`playing`.
+/// chime, or a Settings voice preview): played by arming `active`/`pos`/`playing`.
 struct LongClip {
     pcm: Option<&'static [u8]>,
-    /// Mono bytes already handed to the feeder.
+    active: LongSource,
+    /// Source bytes already handed to the feeder.
     pos: usize,
     playing: bool,
 }
@@ -360,6 +371,7 @@ static LONG_CLIP: embassy_sync::blocking_mutex::Mutex<
     core::cell::RefCell<LongClip>,
 > = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(LongClip {
     pcm: None,
+    active: LongSource::Chime,
     pos: 0,
     playing: false,
 }));
@@ -397,6 +409,7 @@ pub fn play_chime() -> (bool, usize, usize) {
         if c.pcm.is_none() {
             return false;
         }
+        c.active = LongSource::Chime;
         c.pos = 0;
         c.playing = true;
         true
@@ -420,6 +433,70 @@ pub fn play_chime() -> (bool, usize, usize) {
     } else {
         stop_long_clip(); // queue full — don't leave a half-armed clip behind
         (false, n, 3) // 3 = PLAYBACK queue full
+    }
+}
+
+/// Embedded 16 kHz mu-law preview clips ("Hello, I am <Name>.") for the
+/// Settings VOICE page, generated from Deepgram Aura-2 via
+/// `tools/gen_voice_previews.py`. Lives in flash (`.rodata`), 0 B of RAM.
+#[cfg(all(feature = "tts", feature = "has-audio-out"))]
+pub fn voice_preview(voice: stt_proto::voice::TtsVoice) -> &'static [u8] {
+    use stt_proto::voice::TtsVoice;
+    match voice {
+        TtsVoice::Thalia => include_bytes!("../../assets/voice_previews/thalia.ulaw"),
+        TtsVoice::Apollo => include_bytes!("../../assets/voice_previews/apollo.ulaw"),
+        TtsVoice::Helena => include_bytes!("../../assets/voice_previews/helena.ulaw"),
+        TtsVoice::Orion => include_bytes!("../../assets/voice_previews/orion.ulaw"),
+        TtsVoice::Pandora => include_bytes!("../../assets/voice_previews/pandora.ulaw"),
+        TtsVoice::Draco => include_bytes!("../../assets/voice_previews/draco.ulaw"),
+    }
+}
+
+/// Stream a static 16 kHz mu-law clip (e.g. a voice preview) non-blockingly
+/// through the shared `PlaybackFeeder`, without disturbing the registered ping
+/// chime. Drains any prior queued SFX/preview chunks so rapid taps switch
+/// voices cleanly on the very next 16 ms chunk boundary.
+#[cfg(all(feature = "tts", feature = "has-audio-out"))]
+pub fn play_mulaw(data: &'static [u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    LONG_CLIP.lock(|c| {
+        let mut c = c.borrow_mut();
+        c.active = LongSource::Mulaw(data);
+        c.pos = 0;
+        c.playing = true;
+    });
+    drain_queue();
+    let Some(first) = next_long_chunk() else {
+        stop_long_clip();
+        return false;
+    };
+    if PLAYBACK.try_send(first).is_ok() {
+        PLAYBACK_ACTIVE.store(true, Ordering::Relaxed);
+        AMP_REQUEST.store(true, Ordering::Relaxed);
+        true
+    } else {
+        stop_long_clip();
+        false
+    }
+}
+
+/// Stop any in-flight static mu-law preview without interrupting a ping chime.
+#[cfg(all(feature = "tts", feature = "has-audio-out"))]
+pub fn stop_mulaw() {
+    let stopped = LONG_CLIP.lock(|c| {
+        let mut c = c.borrow_mut();
+        if c.playing && matches!(c.active, LongSource::Mulaw(_)) {
+            c.playing = false;
+            c.pos = 0;
+            true
+        } else {
+            false
+        }
+    });
+    if stopped {
+        drain_queue();
     }
 }
 
@@ -489,46 +566,68 @@ fn next_long_chunk() -> Option<PcmChunk> {
     // CLAIM a source range under the lock; BUILD the samples outside it.
     //
     // The lock is a critical section (interrupts OFF). Expanding 8 kHz -> 16 kHz
-    // is a 128-iteration copy loop, and running that with interrupts disabled —
-    // every ~16 ms, from the feeder — starved the I2S DMA long enough to trip a
-    // `Late` error. `top_up` then failed, `silent_clock_task` called
-    // `feeder.abort()`, and abort drops the clip WITHOUT setting CHIME_DONE:
+    // or decoding mu-law is a 128/256-iteration loop, and running that with
+    // interrupts disabled — every ~16 ms, from the feeder — starved the I2S DMA
+    // long enough to trip a `Late` error. `top_up` then failed, `silent_clock_task`
+    // called `feeder.abort()`, and abort drops the clip WITHOUT setting CHIME_DONE:
     // the chime went silent with no completion line and no panic. Keep the
     // critical section to pointer/index bookkeeping only.
-    let (pcm, start, end) = LONG_CLIP.lock(|c| {
+    let (active, src, start, end) = LONG_CLIP.lock(|c| {
         let mut c = c.borrow_mut();
         if !c.playing {
             return None;
         }
-        let pcm = c.pcm?;
-        if c.pos >= pcm.len() {
+        let (is_chime, src) = match c.active {
+            LongSource::Chime => (true, c.pcm?),
+            #[cfg(all(feature = "tts", feature = "has-audio-out"))]
+            LongSource::Mulaw(data) => (false, data),
+        };
+        if c.pos >= src.len() {
             c.playing = false;
-            CHIME_DONE.store(true, Ordering::Relaxed);
+            if is_chime {
+                CHIME_DONE.store(true, Ordering::Relaxed);
+            }
             return None;
         }
         let start = c.pos;
-        // Half a chunk of 8 kHz source -> a full 16 kHz chunk out.
-        let end = (start + PLAY_CHUNK / 2).min(pcm.len());
+        // Both 8 kHz s16le (2x upsample) and 16 kHz mu-law (1 B -> 2 B s16le)
+        // expand PLAY_CHUNK/2 source bytes into one full PLAY_CHUNK PCM slice.
+        let end = (start + PLAY_CHUNK / 2).min(src.len());
         c.pos = end;
-        if end >= pcm.len() {
+        if end >= src.len() {
             c.playing = false;
-            CHIME_DONE.store(true, Ordering::Relaxed);
+            if is_chime {
+                CHIME_DONE.store(true, Ordering::Relaxed);
+            }
         }
-        Some((pcm, start, end))
+        Some((c.active, src, start, end))
     })?;
 
-    // Zero-order hold 2x. Fine here: pure sines <= 1046 Hz, so the images land
-    // far above anything the watch speaker reproduces.
     let mut chunk = PcmChunk::new();
-    for frame in pcm[start..end].chunks_exact(2) {
-        // Capacity is exact by construction: (PLAY_CHUNK/2) bytes in -> PLAY_CHUNK out.
-        let _ = chunk.extend_from_slice(frame);
-        let _ = chunk.extend_from_slice(frame);
+    match active {
+        LongSource::Chime => {
+            // Zero-order hold 2x. Fine here: pure sines <= 1046 Hz, so the images land
+            // far above anything the watch speaker reproduces.
+            for frame in src[start..end].chunks_exact(2) {
+                // Capacity is exact by construction: (PLAY_CHUNK/2) bytes in -> PLAY_CHUNK out.
+                let _ = chunk.extend_from_slice(frame);
+                let _ = chunk.extend_from_slice(frame);
+            }
+            if chunk.is_empty() {
+                return None;
+            }
+            CHIME_BYTES.fetch_add(end - start, Ordering::Relaxed);
+        }
+        #[cfg(all(feature = "tts", feature = "has-audio-out"))]
+        LongSource::Mulaw(_) => {
+            for &b in &src[start..end] {
+                let _ = chunk.extend_from_slice(&tts_proto::mulaw(b).to_le_bytes());
+            }
+            if chunk.is_empty() {
+                return None;
+            }
+        }
     }
-    if chunk.is_empty() {
-        return None;
-    }
-    CHIME_BYTES.fetch_add(end - start, Ordering::Relaxed);
     Some(chunk)
 }
 
@@ -537,7 +636,14 @@ fn next_long_chunk() -> Option<PcmChunk> {
 fn long_clip_live() -> bool {
     LONG_CLIP.lock(|c| {
         let c = c.borrow();
-        c.playing && c.pcm.is_some_and(|p| c.pos < p.len())
+        if !c.playing {
+            return false;
+        }
+        match c.active {
+            LongSource::Chime => c.pcm.is_some_and(|p| c.pos < p.len()),
+            #[cfg(all(feature = "tts", feature = "has-audio-out"))]
+            LongSource::Mulaw(data) => c.pos < data.len(),
+        }
     })
 }
 

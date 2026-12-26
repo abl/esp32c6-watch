@@ -6137,6 +6137,9 @@ async fn main(_spawner: Spawner) -> ! {
                     {
                         voice_hold_up = true;
                     }
+                    // Stop any in-flight voice preview before starting mic capture.
+                    #[cfg(all(feature = "tts", feature = "has-audio-out"))]
+                    audio_out::stop_mulaw();
                     // Start capturing immediately — even if WiFi or Deepgram TLS isn't up yet.
                     // Captured audio compresses into ADPCM slabs (~4.25 KB/s) in `cap_buf`
                     // while the connection opens in the background, then drains and transitions
@@ -7376,13 +7379,21 @@ async fn main(_spawner: Spawner) -> ! {
                         cfg_dirty_at = Some(now);
                     }
                 }
-                // VOICE page: selected Ask TTS voice index (0..5) + persist.
+                // VOICE page: selected Ask TTS voice index (0..5) + persist + preview.
                 if let Some(idx) = shell.req.tts_voice.take() {
                     let next = TtsVoice::from_u8(idx.clamp(0, 255) as u8);
                     shell.set_tts_voice(next.as_u8() as i32);
                     if watch_cfg.tts_voice != next {
                         watch_cfg.tts_voice = next;
                         cfg_dirty_at = Some(now);
+                    }
+                    #[cfg(all(feature = "tts", feature = "has-audio-out"))]
+                    if !muted {
+                        // Paint the selected tile BEFORE starting audio so the
+                        // repaint cannot starve the 48 ms I2S TX DMA ring.
+                        shell.render(&mut display);
+                        audio_out::play_mulaw(audio_out::voice_preview(next));
+                        audio_out::service_amp(&mut amp_en, &mut audio_codec);
                     }
                 }
                 // === Volume + buttons hub drains (#59) ===

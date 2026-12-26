@@ -84,6 +84,7 @@ fn stamp_build_sigil() {
     for path in [
         "src",
         "ui",
+        "assets",
         "crates",              // ALL path deps, incl. the vendored renderer
         "Cargo.toml",
         "Cargo.lock",          // a dependency bump changes the bytes
