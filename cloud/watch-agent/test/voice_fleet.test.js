@@ -5,6 +5,7 @@ import {
   handleDeviceRoute,
   syncBody,
 } from "../src/fleet.js";
+import { page } from "../src/page.js";
 import {
   MAX_AUDIO_FRAME,
   extractDeepgramTranscript,
@@ -274,4 +275,18 @@ test("handleDeviceRoute serves networks ETag/304, sync1, and sliced R2 OTA", asy
   assert.equal(r4.status, 200);
   assert.equal(r4.headers.get("Content-Length"), "3");
   assert.deepEqual(new Uint8Array(await r4.arrayBuffer()), new Uint8Array([30, 40, 50]));
+});
+
+test("admin console page includes WiFi & Fleet tab with valid inline script", () => {
+  const html = page("test-nonce-123", { parentEmail: "parent@example.com" });
+  assert.match(html, /id="tab-fleet"/);
+  assert.match(html, /id="view-fleet"/);
+  assert.match(html, /\/admin\/api\/networks/);
+  assert.match(html, /\/admin\/api\/fleet/);
+  assert.match(html, /\/admin\/api\/notify/);
+  assert.match(html, /\/admin\/api\/notifications/);
+  const scriptMatch = html.match(/<script nonce="test-nonce-123">([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, "expected inline script with nonce");
+  // Verify the rendered inline script parses cleanly as JavaScript.
+  new Function(scriptMatch[1]);
 });

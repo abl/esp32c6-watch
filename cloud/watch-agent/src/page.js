@@ -65,6 +65,7 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
   code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; background:#0c0f13; padding:1px 5px; border-radius:4px; }
   .muted { color:var(--muted); font-size:12px; }
   .err { color:#fca5a5; margin:8px 0; }
+  .ok-msg { color:#86efac; margin:8px 0; font-size:12px; }
   .checks { display:flex; gap:12px; flex-wrap:wrap; margin:6px 0; }
   .checks label { flex-direction:row; align-items:center; flex:0 0 auto; min-width:auto; color:var(--fg); font-size:13px; }
   .hidden { display:none; }
@@ -78,6 +79,7 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
 </header>
 <nav>
   <button id="tab-watches" class="active">Watches &amp; Profiles</button>
+  <button id="tab-fleet">WiFi &amp; Fleet</button>
   <button id="tab-memories">Memories &amp; Audit</button>
   <button id="tab-turns">Conversation Log</button>
   <button id="tab-realm">Minecraft Realm</button>
@@ -146,6 +148,71 @@ export function page(nonce, { parentEmail = "", honeycombUrlTemplate = "" } = {}
           <button type="button" id="pf-reset" class="btn">New Profile</button>
         </div>
       </form>
+    </div>
+  </section>
+
+  <section id="view-fleet" class="hidden">
+    <div class="card">
+      <h2>Watch WiFi Networks</h2>
+      <p class="muted" style="margin-top:0">Watches pick up changes the next time they connect and join the strongest network listed here. Passwords are encrypted at rest and never sent back to the browser.</p>
+      <div id="wifi-list" class="muted">Loading…</div>
+      <div id="wifi-msg" class="ok-msg hidden" role="status"></div>
+      <h3 id="wifi-form-title">Add a Network</h3>
+      <form id="wifi-form">
+        <div class="row">
+          <label>Network name (SSID)
+            <input id="wifi-ssid" required maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="e.g. HomeWiFi">
+          </label>
+          <label>Password
+            <input id="wifi-psk" type="password" maxlength="63" autocomplete="new-password" placeholder="8 to 63 characters">
+          </label>
+        </div>
+        <div class="row">
+          <div id="wifi-hint" class="muted" style="flex:1">8 to 63 characters.</div>
+          <label style="flex:0 0 auto;min-width:auto;flex-direction:row;align-items:center;gap:6px;color:var(--fg);font-size:13px">
+            <input type="checkbox" id="wifi-open"> Open network (no password)
+          </label>
+        </div>
+        <div class="row">
+          <button type="submit" class="btn primary" id="wifi-save">Save Network</button>
+          <button type="button" class="btn hidden" id="wifi-cancel">Cancel</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h2 style="margin:0">Fleet Status &amp; OTA</h2>
+        <div class="row" style="margin:0">
+          <span class="muted">Active OTA build: <code id="fleet-ota">none</code></span>
+          <button type="button" id="fleet-refresh" class="btn sm">Refresh</button>
+        </div>
+      </div>
+      <div id="fleet-devices" class="muted">Loading…</div>
+    </div>
+
+    <div class="card">
+      <h2>Send Watch Notification</h2>
+      <form id="notify-form">
+        <div class="row">
+          <label>Target
+            <select id="notify-target"><option value="*">All watches</option></select>
+          </label>
+          <label>Title (max 32)
+            <input id="notify-title" maxlength="32" required placeholder="e.g. Dinner time">
+          </label>
+          <label>Body (max 96)
+            <input id="notify-body" maxlength="96" placeholder="Optional message">
+          </label>
+        </div>
+        <div class="row">
+          <button type="submit" class="btn primary">Send Notification</button>
+          <button type="button" id="notify-clear" class="btn danger">Clear Log</button>
+          <span id="notify-msg" class="ok-msg hidden" role="status" style="margin:0"></span>
+        </div>
+      </form>
+      <h3>Recent Notifications</h3>
+      <div id="fleet-notifs" class="muted">Loading…</div>
     </div>
   </section>
 
@@ -260,7 +327,7 @@ function showErr(msg) {
 
 async function api(path, opts = {}) {
   showErr("");
-  const headers = opts.body ? { "Content-Type": "application/json" } : {};
+  const headers = opts.body || (opts.method && opts.method !== "GET") ? { "Content-Type": "application/json" } : {};
   const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
@@ -289,16 +356,18 @@ function traceNode(traceId) {
 }
 
 function switchTab(name) {
-  for (const t of ["watches", "memories", "turns", "realm"]) {
+  for (const t of ["watches", "fleet", "memories", "turns", "realm"]) {
     $("tab-" + t).classList.toggle("active", t === name);
     $("view-" + t).classList.toggle("hidden", t !== name);
   }
+  if (name === "fleet") { loadNetworks(); loadFleet(); }
   if (name === "memories") loadMemories();
   if (name === "turns") loadTurns();
   if (name === "realm") loadRealm();
 }
 
 $("tab-watches").onclick = () => switchTab("watches");
+$("tab-fleet").onclick = () => switchTab("fleet");
 $("tab-memories").onclick = () => switchTab("memories");
 $("tab-turns").onclick = () => switchTab("turns");
 $("tab-realm").onclick = () => switchTab("realm");
@@ -847,6 +916,212 @@ $("realm-config-form").onsubmit = async (ev) => {
   } catch (e) { showErr(e.message); }
 };
 
+// ---- WiFi & Fleet tab ----
+let wifiEditingId = null;
+
+function setFlash(id, msg) {
+  const elNode = $(id);
+  if (!msg) { elNode.classList.add("hidden"); elNode.textContent = ""; return; }
+  elNode.textContent = msg;
+  elNode.classList.remove("hidden");
+}
+
+function fmtAgo(ms) {
+  if (!ms) return "—";
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+}
+
+function fmtUptime(sec) {
+  if (!sec) return "—";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h > 0 ? h + "h " + m + "m" : m + "m";
+}
+
+function editWifi(net) {
+  wifiEditingId = net ? net.id : null;
+  $("wifi-form-title").textContent = net ? "Edit Network: " + net.ssid : "Add a Network";
+  $("wifi-ssid").value = net ? net.ssid : "";
+  $("wifi-psk").value = "";
+  $("wifi-open").checked = Boolean(net && net.open);
+  $("wifi-psk").disabled = $("wifi-open").checked;
+  $("wifi-hint").textContent = net && !net.open ? "Leave empty to keep the current password." : "8 to 63 characters.";
+  $("wifi-cancel").classList.toggle("hidden", !net);
+}
+
+async function loadNetworks() {
+  try {
+    const nets = await api("/admin/api/networks");
+    renderNetworks(nets);
+  } catch (e) { showErr(e.message); }
+}
+
+function renderNetworks(nets) {
+  const root = $("wifi-list");
+  if (!nets || !nets.length) {
+    root.textContent = "No WiFi networks saved yet. Add one below.";
+    return;
+  }
+  const tbl = el("table", {}, [
+    el("thead", {}, [el("tr", {}, ["SSID", "Security", "Actions"].map((t) => el("th", { text: t })))]),
+  ]);
+  const tb = el("tbody");
+  for (const n of nets) {
+    const editBtn = el("button", {
+      class: "btn sm",
+      text: "Edit",
+      onclick: () => { editWifi(n); $("wifi-ssid").focus(); },
+    });
+    const delBtn = el("button", {
+      class: "btn sm danger",
+      text: "Delete",
+      onclick: async () => {
+        if (!confirm("Delete WiFi network " + n.ssid + "?")) return;
+        try {
+          await api("/admin/api/networks", { method: "DELETE", body: JSON.stringify({ id: n.id }) });
+          if (wifiEditingId === n.id) editWifi(null);
+          await loadNetworks();
+          setFlash("wifi-msg", "Deleted " + n.ssid + ".");
+        } catch (e) { showErr(e.message); }
+      },
+    });
+    tb.append(el("tr", {}, [
+      el("td", {}, [el("code", { text: n.ssid })]),
+      el("td", {}, [el("span", { class: "pill " + (n.open ? "pending" : "online"), text: n.open ? "open" : "WPA/WPA2" })]),
+      el("td", {}, [editBtn, " ", delBtn]),
+    ]));
+  }
+  tbl.append(tb);
+  root.innerHTML = "";
+  root.append(tbl);
+}
+
+$("wifi-open").onchange = () => { $("wifi-psk").disabled = $("wifi-open").checked; };
+$("wifi-cancel").onclick = () => editWifi(null);
+$("wifi-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  setFlash("wifi-msg", "");
+  const psk = $("wifi-open").checked ? "" : ($("wifi-psk").value || undefined);
+  if (psk === undefined && !wifiEditingId) {
+    return showErr("Enter a password, or check Open network.");
+  }
+  try {
+    await api("/admin/api/networks", {
+      method: "PUT",
+      body: JSON.stringify({ id: wifiEditingId || undefined, ssid: $("wifi-ssid").value, psk }),
+    });
+    editWifi(null);
+    await loadNetworks();
+    setFlash("wifi-msg", "Saved. Watches will sync this list on their next connection.");
+  } catch (e) { showErr(e.message); }
+};
+
+async function loadFleet() {
+  try {
+    const data = await api("/admin/api/fleet");
+    renderFleet(data);
+  } catch (e) { showErr(e.message); }
+}
+
+function renderFleet(data) {
+  $("fleet-ota").textContent = data.otaDefault || "none";
+  const devices = data.devices || [];
+  const notifs = data.notifications || [];
+
+  const sel = $("notify-target");
+  const prev = sel.value;
+  const sigils = new Set(devices.map((d) => d.sigil));
+  for (const w of state.watches || []) sigils.add(w.sigil);
+  sel.innerHTML = "";
+  sel.append(el("option", { value: "*", text: "All watches (*)" }));
+  for (const s of [...sigils].sort()) {
+    sel.append(el("option", { value: s, text: s }));
+  }
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+
+  const dRoot = $("fleet-devices");
+  if (!devices.length) {
+    dRoot.textContent = "No watches have synced yet.";
+  } else {
+    const tbl = el("table", {}, [
+      el("thead", {}, [el("tr", {}, ["Sigil", "Battery", "Firmware", "Build", "Steps", "Uptime", "Last Sync"].map((t) => el("th", { text: t })))]),
+    ]);
+    const tb = el("tbody");
+    for (const d of devices) {
+      const battCells = [document.createTextNode(d.batt + "%")];
+      if (d.chg) battCells.push(" ", el("span", { class: "pill online", text: "chg" }));
+      if (d.mv) battCells.push(" ", el("span", { class: "muted", text: "(" + d.mv + "mV)" }));
+      tb.append(el("tr", {}, [
+        el("td", {}, [el("code", { text: d.sigil })]),
+        el("td", {}, battCells),
+        el("td", { text: "v" + d.fw }),
+        el("td", {}, [el("code", { text: String(d.build || 0) })]),
+        el("td", { class: "muted", text: String(d.steps ?? 0) }),
+        el("td", { class: "muted", text: fmtUptime(d.uptime) }),
+        el("td", { class: "muted", text: fmtAgo(d.last_seen), title: fmtTime(d.last_seen) }),
+      ]));
+    }
+    tbl.append(tb);
+    dRoot.innerHTML = "";
+    dRoot.append(tbl);
+  }
+
+  const nRoot = $("fleet-notifs");
+  if (!notifs.length) {
+    nRoot.textContent = "No recent notifications.";
+  } else {
+    const tbl = el("table", {}, [
+      el("thead", {}, [el("tr", {}, ["#", "Target", "Title", "Body", "Sent"].map((t) => el("th", { text: t })))]),
+    ]);
+    const tb = el("tbody");
+    for (const n of notifs) {
+      tb.append(el("tr", {}, [
+        el("td", { class: "muted", text: "#" + n.id }),
+        el("td", {}, [el("code", { text: n.target })]),
+        el("td", { text: n.title }),
+        el("td", { class: "muted", text: n.body || "—" }),
+        el("td", { class: "muted", text: fmtAgo(n.created_at), title: fmtTime(n.created_at) }),
+      ]));
+    }
+    tbl.append(tb);
+    nRoot.innerHTML = "";
+    nRoot.append(tbl);
+  }
+}
+
+$("fleet-refresh").onclick = () => { loadNetworks(); loadFleet(); };
+$("notify-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  setFlash("notify-msg", "");
+  try {
+    await api("/admin/api/notify", {
+      method: "POST",
+      body: JSON.stringify({
+        target: $("notify-target").value,
+        title: $("notify-title").value,
+        body: $("notify-body").value,
+      }),
+    });
+    $("notify-title").value = "";
+    $("notify-body").value = "";
+    await loadFleet();
+    setFlash("notify-msg", "Queued for next watch sync.");
+  } catch (e) { showErr(e.message); }
+};
+$("notify-clear").onclick = async () => {
+  if (!confirm("Clear notification log?")) return;
+  try {
+    await api("/admin/api/notifications", { method: "DELETE", body: "{}" });
+    await loadFleet();
+    setFlash("notify-msg", "Notification log cleared.");
+  } catch (e) { showErr(e.message); }
+};
+
+editWifi(null);
 loadOverview();
 </script>
 </body>
