@@ -7460,9 +7460,11 @@ async fn main(_spawner: Spawner) -> ! {
                 }
 
                 // === NETWORK flow: scan → pick → password → connect ===
-                // A connect can be triggered by two paths this tick (an OPEN
-                // network pick, or ✓ on the password) — one shared arm below.
+                // A connect can be triggered by three paths this tick (an OPEN
+                // or known-PSK network pick, ✓ on a known-PSK manual SSID, or
+                // ✓ on the password) — one shared arm below.
                 let mut net_connect = false;
+                let mut net_need_pass = false;
                 // Scan trigger (choose-network + rescan): raise the picker and
                 // hand the sweep to net_task (#53). The loop keeps rendering —
                 // the scanning animation actually animates now — and rows
@@ -7496,8 +7498,9 @@ async fn main(_spawner: Spawner) -> ! {
                     shell.set_wifi_nets(&top);
                     shell.set_net_scanning(net.scanning);
                 }
-                // Picker row tapped: secured → password keyboard; OPEN network
-                // → connect right away with an empty password.
+                // Picker row tapped: OPEN network → connect right away with an
+                // empty password; secured → connect right away if a PSK is
+                // already known, otherwise open the password keyboard.
                 if let Some(i) = shell.req.wifi_pick.take() {
                     if let Some((ssid, secured)) = scan_list.get(i as usize) {
                         pending_ssid.clear();
@@ -7505,10 +7508,7 @@ async fn main(_spawner: Spawner) -> ! {
                         kb_buf.clear();
                         kb_plain = false;
                         if *secured {
-                            net_edit = NetEdit::Pass;
-                            net_view = 2;
-                            shell.set_net_view(net_view);
-                            push_kb(&shell, false, pending_ssid.as_str(), "", kb_plain);
+                            net_need_pass = true;
                         } else {
                             net_connect = true;
                         }
@@ -7578,18 +7578,18 @@ async fn main(_spawner: Spawner) -> ! {
                         kb_plain,
                     );
                 }
-                // ✓ commit: SSID stage advances to the password; password
-                // stage connects (empty password allowed — open networks).
+                // ✓ commit: SSID stage connects right away if a PSK is already
+                // known, otherwise advances to the password; password stage
+                // connects (empty password allowed — open networks).
                 if shell.req.kb_done.take() {
                     match net_edit {
                         NetEdit::Ssid => {
                             if !kb_buf.is_empty() {
                                 pending_ssid.clear();
                                 let _ = pending_ssid.push_str(kb_buf.as_str());
-                                net_edit = NetEdit::Pass;
                                 kb_buf.clear();
                                 kb_plain = false;
-                                push_kb(&shell, false, pending_ssid.as_str(), "", kb_plain);
+                                net_need_pass = true;
                             }
                         }
                         NetEdit::Pass => net_connect = true,
@@ -7609,6 +7609,30 @@ async fn main(_spawner: Spawner) -> ! {
                         net_view = 0;
                     }
                     shell.set_net_view(net_view);
+                }
+                // Shared password gate: if a PSK for `pending_ssid` is already
+                // known (saved Settings creds, cloud WiFi list, or build-time
+                // seed) and did not just fail in this Settings session, skip
+                // the keyboard and connect straight away.
+                if net_need_pass {
+                    if let Some(psk) = known_wifi_psk(
+                        pending_ssid.as_str(),
+                        &watch_cfg,
+                        net_status,
+                        flash,
+                        config_offset,
+                    )
+                    .await
+                    {
+                        println!("[NET] using known PSK for {:?}", pending_ssid.as_str());
+                        let _ = kb_buf.push_str(psk.as_str());
+                        net_connect = true;
+                    } else {
+                        net_edit = NetEdit::Pass;
+                        net_view = 2;
+                        shell.set_net_view(net_view);
+                        push_kb(&shell, false, pending_ssid.as_str(), "", kb_plain);
+                    }
                 }
                 // Shared connect arm: persist here (main owns flash config),
                 // then hand the creds to net_task — SetCreds reconnects with
@@ -7639,6 +7663,7 @@ async fn main(_spawner: Spawner) -> ! {
                     net_status = if sent { 1 } else { 3 };
                     net_edit = NetEdit::None;
                     kb_buf.clear();
+                    kb_bksp_held = false;
                     net_view = 0;
                     shell.set_net_view(net_view);
                     shell.set_net_status(net_status);
@@ -8493,6 +8518,44 @@ fn push_shade(shell: &ShellUi) {
         heapless::Vec::new();
     crate::notify::snapshot(&mut buf);
     shell.set_shade_cards(&buf);
+}
+
+/// Look up a known non-empty PSK for `ssid`: saved Settings creds, then the
+/// cloud WiFi list in flash, then the compile-time `WIFI_SSID`/`WIFI_PASS`
+/// seed. Skips the exact password that just failed for `ssid` in this Settings
+/// session (`net_status == 3`) so a mistyped or rotated password still lets
+/// the user reach the keyboard.
+async fn known_wifi_psk(
+    ssid: &str,
+    watch_cfg: &peripherals::config::WatchConfig,
+    net_status: i32,
+    #[cfg_attr(not(feature = "https"), allow(unused_variables))] flash: &FlashMutex,
+    #[cfg_attr(not(feature = "https"), allow(unused_variables))] config_offset: Option<u32>,
+) -> Option<heapless::String<64>> {
+    let failed_pass = (net_status == 3 && watch_cfg.ssid.as_str() == ssid)
+        .then_some(watch_cfg.pass.as_str());
+    let usable = |p: &str| !p.is_empty() && failed_pass != Some(p);
+
+    if watch_cfg.ssid.as_str() == ssid && usable(watch_cfg.pass.as_str()) {
+        return Some(watch_cfg.pass.clone());
+    }
+    #[cfg(feature = "https")]
+    if let Some(off) = config_offset {
+        if let Some(psk) = crate::net::wifi_list::find_psk(flash, off, ssid).await {
+            if usable(psk.as_str()) {
+                return Some(psk);
+            }
+        }
+    }
+    if let (Some(env_ssid), Some(env_pass)) = (option_env!("WIFI_SSID"), option_env!("WIFI_PASS")) {
+        if env_ssid == ssid && usable(env_pass) {
+            let mut p = heapless::String::new();
+            if p.push_str(env_pass).is_ok() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Push the Settings-hub keyboard display state (v0.9.0 NETWORK flow). Rust

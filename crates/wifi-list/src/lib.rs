@@ -44,6 +44,12 @@ pub fn networks(text: &[u8]) -> impl Iterator<Item = Network> + '_ {
     lines(rest).filter_map(line)
 }
 
+/// The saved PSK for `ssid` in a valid list text, if present (empty for an open
+/// network); `None` if absent or `text` is invalid.
+pub fn find_psk(text: &[u8], ssid: &str) -> Option<String<64>> {
+    networks(text).find(|n| n.ssid.as_str() == ssid).map(|n| n.psk)
+}
+
 /// Writes the flash record for `text`. Returns its length, or `None` if `text` is invalid.
 pub fn to_record(text: &[u8], out: &mut [u8; RECORD_LEN]) -> Option<usize> {
     check(text)?;
@@ -160,5 +166,14 @@ mod tests {
         assert_eq!(from_record(&[]), None);
         assert_eq!(to_record(b"nope", &mut rec), None);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+    #[test]
+    fn finds_psk_by_ssid() {
+        assert_eq!(find_psk(TEXT, "A ").as_deref(), Some("passw0rd"));
+        assert_eq!(find_psk(TEXT, "é").as_deref(), Some(""));
+        assert_eq!(find_psk(TEXT, "A"), None);
+        assert_eq!(find_psk(TEXT, "missing"), None);
+        assert_eq!(find_psk(b"wifi1 0\n", "A "), None);
+        assert_eq!(find_psk(b"not a valid list", "A "), None);
     }
 }

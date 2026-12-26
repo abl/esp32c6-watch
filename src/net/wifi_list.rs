@@ -175,6 +175,14 @@ async fn fetch_on(
     Ok(reusable)
 }
 
+/// Saved PSK for `ssid` from the cloud WiFi list in flash, if present (empty
+/// for an open network); `None` if the list is absent/invalid or has no match.
+pub async fn find_psk(flash: &FlashMutex, config_at: u32, ssid: &str) -> Option<PassBuf> {
+    let rec = load(flash, config_at).await?;
+    let text = from_record(&rec)?;
+    ::wifi_list::find_psk(text, ssid)
+}
+
 /// The strongest network in reach that is on the saved list, and its channel.
 pub async fn pick(
     controller: &mut WifiController<'static>,
